@@ -51,8 +51,8 @@ namespace XboxPrefill.Handlers
                 response.EnsureSuccessStatusCode();
                 html = await response.Content.ReadAsStringAsync(cancellationToken);
             }
-            // A user cancellation (token signalled) must propagate so the socket "CANCEL" works, but an
-            // HttpClient timeout also surfaces as OperationCanceledException with the token NOT signalled -
+            // A user cancellation (token signaled) must propagate so the socket "CANCEL" works, but an
+            // HttpClient timeout also surfaces as OperationCanceledException with the token NOT signaled -
             // that is a network failure and must degrade to the documented empty-result fallback, not crash
             // the whole "Top" prefill run.
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)

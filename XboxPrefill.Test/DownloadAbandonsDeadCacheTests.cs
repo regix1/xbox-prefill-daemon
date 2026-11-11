@@ -4,6 +4,7 @@ using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Models;
 using XboxPrefill.Models.ApiResponses;
+using XboxPrefill.Models.Exceptions;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test
@@ -32,7 +33,7 @@ namespace XboxPrefill.Test
             using var messageHandler = new StubCacheHandler(requestsToFail: int.MaxValue);
             using var downloadHandler = new DownloadHandler(AnsiConsole.Console, NullProgress.Instance, messageHandler, LancacheAddress);
 
-            var exception = await Assert.ThrowsAsync<TimeoutException>(
+            var exception = await Assert.ThrowsAsync<CacheDomainMissingException>(
                 () => downloadHandler.DownloadQueuedChunksAsync(BuildQueue(QueueLength), BuildManifest()));
 
             Assert.Contains(LancacheAddress, exception.Message, StringComparison.Ordinal);
@@ -100,7 +101,7 @@ namespace XboxPrefill.Test
         /// instance covers both a cache that is entirely down and one that recovers after a bad first wave.
         /// Failures are immediate rather than slow so the tests do not sit through the real header timeout.
         /// </summary>
-        private sealed class StubCacheHandler : HttpMessageHandler
+        internal sealed class StubCacheHandler : HttpMessageHandler
         {
             private readonly int _requestsToFail;
             private int _requestCount;

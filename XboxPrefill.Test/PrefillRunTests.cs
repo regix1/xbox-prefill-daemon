@@ -14,7 +14,7 @@ public sealed class PrefillRunTests
         await owner.StartAsync(token => Task.Delay(Timeout.Infinite, token));
         var rejected = await commands.HandleCommandAsync(ConcurrentPrefillTests.Start("A", protocol), CancellationToken.None);
         Assert.False(rejected.Success);
-        await owner.CancelAndWaitAsync();
+        await owner.CancelAllAndWaitAsync();
     }
 
     [Fact]
@@ -32,6 +32,25 @@ public sealed class PrefillRunTests
             }, CancellationToken.None);
             Assert.False(response.Success);
             Assert.Equal("operation-not-found", response.ErrorCode);
+        }
+    }
+
+    [Fact]
+    public async Task RestartedDaemonAnswersWithTheTypedInstanceChangedCode()
+    {
+        var protocol = new PrefillProtocol(3, "3");
+        await using var commands = new SocketCommandInterface(0, protocol, (_, _) => Task.CompletedTask);
+        foreach (var type in new[] { "cancel-prefill", "get-operation" })
+        {
+            // An id from before the restart is what a manager still holding the old instance sends.
+            var response = await commands.HandleCommandAsync(new CommandRequest
+            {
+                Id = type,
+                Type = type,
+                Parameters = new() { ["operationId"] = "A", ["daemonInstanceId"] = Guid.NewGuid().ToString("D") }
+            }, CancellationToken.None);
+            Assert.False(response.Success);
+            Assert.Equal("instance-changed", response.ErrorCode);
         }
     }
 
@@ -56,7 +75,7 @@ public sealed class PrefillRunTests
         await Task.WhenAll(entered.Values.Select(value => value.Task)).WaitAsync(TimeSpan.FromSeconds(10));
         fail.TrySetResult();
         var owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface).GetField("_prefillOperation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(commands)!;
-        await Task.WhenAll(owner.WaitAsync("A"), owner.WaitAsync("B"), owner.WaitAsync("C")).WaitAsync(TimeSpan.FromSeconds(10));
+        await ConcurrentPrefillTests.WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
         foreach (var id in new[] { "A", "B", "C" })
         {
             Assert.Equal("failed", owner.GetOperation(id)!.State);

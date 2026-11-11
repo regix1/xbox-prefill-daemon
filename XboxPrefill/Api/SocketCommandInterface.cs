@@ -28,7 +28,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     private XboxPrefillApi? _api;
     private Task? _loginTask;
     private volatile bool _isLoggedIn;
-    private bool _isLoggingIn;
+    private volatile bool _isLoggingIn;
     private bool _disposed;
 
     // Bumped by logout (and cancel-login) so a login task that is still unwinding (or already
@@ -37,6 +37,24 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     // loop, read from thread-pool login-task continuations after an await - always accessed via
     // Interlocked, never a plain read/increment.
     private long _loginGeneration;
+
+    // Held while a login task checks its generation and changes shared login state, and while a new
+    // sign-in, logout or cancel bumps the generation and takes that state over, so neither lands in
+    // the middle of the other.
+    private readonly object _loginLock = new();
+
+    // The generation of the last sign-in that failed, so a cancel that lands during its failure push
+    // does not send a second, reasonless ending.
+    private long _failedLoginGeneration;
+
+    // The failure push of the last sign-in that failed. A cancel that finds no sign-in running answers only once
+    // it is out, so a client reads that push before the reply and never takes it as the ending of a sign-in it
+    // starts after the reply.
+    private Task _failurePush = Task.CompletedTask;
+
+    // A sign-in whose failure is only being pushed is over: a new one may start and take over its cleanup.
+    private bool LoginRunning
+        => _isLoggingIn && Interlocked.Read(ref _failedLoginGeneration) != Interlocked.Read(ref _loginGeneration);
 
     // How long logout waits for an in-flight login task to unwind before force-cleaning up
     // anyway. Logout must never hang on a stuck login.
@@ -172,6 +190,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 Id = request.Id,
                 Success = false,
                 Error = ex.Message,
+                ErrorCode = ex.Message is "instance-changed" or "ambiguous-operation" ? ex.Message : null,
                 CompletedAt = DateTime.UtcNow
             };
         }
@@ -202,7 +221,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             });
         }
 
-        if (_isLoggingIn)
+        if (LoginRunning)
         {
             _progress.OnLog(LogLevel.Info, "Login already in progress");
             return Task.FromResult(new CommandResponse
@@ -218,17 +237,6 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         {
             return Task.FromResult(new CommandResponse { Id = request.Id, Error = "Active runs are still draining." });
         }
-        if (_api != null) CleanupApiInstance();
-        _progress.OnLog(LogLevel.Info, "Starting secure login process via socket...");
-        _isLoggingIn = true;
-
-        _loginCts?.Dispose();
-        _loginCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-        var loginCts = _loginCts;
-
-        // Captured now: if logout runs before this task settles, it bumps _loginGeneration so a
-        // late-completing (superseded) task can tell and must not touch shared login state.
-        var loginGeneration = Interlocked.Increment(ref _loginGeneration);
 
         var api = new XboxPrefillApi(
             _authProvider,
@@ -236,7 +244,23 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             _budget,
             _protocol.MaxConcurrentRequests,
             _clock);
-        _api = api;
+        long loginGeneration;
+        CancellationTokenSource loginCts;
+        lock (_loginLock)
+        {
+            // Captured now: if logout runs before this task settles, it bumps _loginGeneration so a
+            // late-completing (superseded) task can tell and must not touch shared login state. Taken
+            // before the cleanup below so a failed sign-in still pushing its failure leaves this one alone.
+            loginGeneration = Interlocked.Increment(ref _loginGeneration);
+            if (_api != null) CleanupApiInstance();
+            _progress.OnLog(LogLevel.Info, "Starting secure login process via socket...");
+            _isLoggingIn = true;
+
+            _loginCts?.Dispose();
+            _loginCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            loginCts = _loginCts;
+            _api = api;
+        }
 
         _loginTask = Task.Run(async () =>
         {
@@ -244,50 +268,74 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             {
                 await api.InitializeAsync(loginCts.Token);
 
-                if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                lock (_loginLock)
                 {
-                    _progress.OnLog(LogLevel.Info, "Login superseded by logout - discarding orphaned session");
-                    DisposeOrphanedApi(api);
-                    return;
-                }
+                    if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                    {
+                        _progress.OnLog(LogLevel.Info, "Login superseded by logout - discarding orphaned session");
+                        DisposeOrphanedApi(api);
+                        return;
+                    }
 
-                _isLoggedIn = true;
-                _authLost = false;
-                _isLoggingIn = false;
+                    _isLoggedIn = true;
+                    _authLost = false;
+                    _isLoggingIn = false;
+                }
                 _progress.OnLog(LogLevel.Info, "Login successful - commands now available");
 
                 await BroadcastStatusAsync("logged-in", "Authenticated and ready for commands", api.DisplayName);
             }
-            catch (OperationCanceledException)
+            // An HttpClient timeout also throws a cancel exception without the login's token set; that is a
+            // failure, so it goes to the failure arm and carries login-failed.
+            catch (OperationCanceledException) when (loginCts.IsCancellationRequested)
             {
-                _progress.OnLog(LogLevel.Info, "Login cancelled");
+                _progress.OnLog(LogLevel.Info, "Login canceled");
                 if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                 {
                     DisposeOrphanedApi(api);
                     return;
                 }
-                _isLoggingIn = false;
-                CleanupApiInstance();
-                await BroadcastStatusAsync("awaiting-login", "Login cancelled - ready for new attempt");
+                // The flag stays up until the push is out, so no status read between them says no sign-in
+                // without the reason. A cancel during the push owns the cleanup.
+                await BroadcastStatusAsync("awaiting-login", "Login canceled - ready for new attempt");
+                lock (_loginLock)
+                {
+                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                        CleanupApiInstance();
+                }
             }
             catch (Exception ex)
             {
                 _progress.OnLog(LogLevel.Error, $"Login failed: {ex.Message}");
-                if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                var failurePush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (_loginLock)
                 {
-                    DisposeOrphanedApi(api);
-                    return;
+                    if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                    {
+                        DisposeOrphanedApi(api);
+                        return;
+                    }
+                    // Marks this sign-in over, so a new one may start during the push and own the cleanup.
+                    Interlocked.Exchange(ref _failedLoginGeneration, loginGeneration);
+                    _failurePush = failurePush.Task;
                 }
-                _isLoggingIn = false;
-                CleanupApiInstance();
-                await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}");
+                await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed");
+                failurePush.SetResult();
+                lock (_loginLock)
+                {
+                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                        CleanupApiInstance();
+                }
             }
             finally
             {
-                if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                lock (_loginLock)
                 {
-                    _loginCts?.Dispose();
-                    _loginCts = null;
+                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                    {
+                        _loginCts?.Dispose();
+                        _loginCts = null;
+                    }
                 }
             }
         }, loginCts.Token);
@@ -307,7 +355,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     {
         // Bump the generation so any login task still unwinding (or one that never observes
         // the cancellation below) cannot resurrect _isLoggedIn/_api once it finally settles.
-        Interlocked.Increment(ref _loginGeneration);
+        lock (_loginLock) Interlocked.Increment(ref _loginGeneration);
 
         // Logout while a login is in progress: cancel it the same way cancel-login does, then
         // fall through to the same cleanup + credential wipe below (cancel-then-forget). Xbox
@@ -321,7 +369,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             {
                 if (_loginCts != null) await _loginCts.CancelAsync();
             }
-            catch (Exception ex) { _progress.OnLog(LogLevel.Debug, $"Error cancelling login CTS: {ex.Message}"); }
+            catch (Exception ex) { _progress.OnLog(LogLevel.Debug, $"Error canceling login CTS: {ex.Message}"); }
 
             // Bounded wait for the login task to unwind. A stuck login must never hang logout -
             // if it doesn't finish in time we force-cleanup below anyway; the generation bump
@@ -356,14 +404,30 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
     private async Task<CommandResponse> HandleCancelLoginAsync(CommandRequest request)
     {
-        if (!_isLoggingIn)
-            return new CommandResponse { Id = request.Id, Success = true, Message = "No login in progress" };
-        _progress.OnLog(LogLevel.Info, "Cancelling login...");
+        // The check and the bump are one step, so a failure arm cannot mark the sign-in failed and
+        // push its ending between them.
+        Task? failurePush = null;
+        lock (_loginLock)
+        {
+            if (!LoginRunning)
+            {
+                failurePush = _failurePush;
+            }
+            else
+            {
+                _progress.OnLog(LogLevel.Info, "Canceling login...");
 
-        // Bump the generation first, same as logout: a login task that races past this
-        // cancellation (or whose exception is swallowed) must not be able to resurrect
-        // _isLoggedIn/_api once it finally settles, even though this handler isn't a logout.
-        Interlocked.Increment(ref _loginGeneration);
+                // Bump the generation first, same as logout: a login task that races past this
+                // cancellation (or whose exception is swallowed) must not be able to resurrect
+                // _isLoggedIn/_api once it finally settles, even though this handler isn't a logout.
+                Interlocked.Increment(ref _loginGeneration);
+            }
+        }
+        if (failurePush != null)
+        {
+            await failurePush;
+            return new CommandResponse { Id = request.Id, Success = true, Message = "No login in progress" };
+        }
 
         _authProvider.CancelPendingRequest();
 
@@ -371,60 +435,37 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         {
             if (_loginCts != null) await _loginCts.CancelAsync();
         }
-        catch (Exception ex) { _progress.OnLog(LogLevel.Debug, $"Error cancelling login CTS: {ex.Message}"); }
+        catch (Exception ex) { _progress.OnLog(LogLevel.Debug, $"Error canceling login CTS: {ex.Message}"); }
 
         CleanupApiInstance();
-        await BroadcastStatusAsync("awaiting-login", "Login cancelled - ready for new attempt");
+        await BroadcastStatusAsync("awaiting-login", "Login canceled - ready for new attempt");
 
         return new CommandResponse
         {
             Id = request.Id,
             Success = true,
-            Message = "Login cancelled",
+            Message = "Login canceled",
             CompletedAt = DateTime.UtcNow
         };
     }
 
-    private async Task<CommandResponse> HandleCancelPrefillAsync(
+    private Task<CommandResponse> HandleCancelPrefillAsync(
         CommandRequest request,
         CancellationToken cancellationToken)
     {
-        if (request.Parameters?.TryGetValue("operationId", out var operationId) == true)
-        {
-            var instance = request.Parameters.GetValueOrDefault("daemonInstanceId") ?? string.Empty;
-            _protocol.ValidateInstance(instance);
-            var snapshot = _prefillOperation.Cancel(operationId, instance);
-            return new CommandResponse
-            {
-                Id = request.Id,
-                Success = snapshot != null,
-                Data = snapshot,
-                Error = snapshot == null ? "operation-not-found" : null,
-                ErrorCode = snapshot == null ? "operation-not-found" : null
-            };
-        }
-
-        if (!_prefillOperation.IsRunning)
-        {
-            return new CommandResponse
-            {
-                Id = request.Id,
-                Success = true,
-                Message = "No prefill in progress",
-                CompletedAt = DateTime.UtcNow
-            };
-        }
-
-        _progress.OnLog(LogLevel.Info, "Cancelling prefill...");
-        await _prefillOperation.CancelAndWaitAsync(cancellationToken);
-
-        return new CommandResponse
+        var operationId = request.Parameters?.GetValueOrDefault("operationId")
+            ?? throw new ArgumentException("operationId is required.");
+        var instance = request.Parameters.GetValueOrDefault("daemonInstanceId") ?? string.Empty;
+        _protocol.ValidateInstance(instance);
+        var snapshot = _prefillOperation.Cancel(operationId, instance);
+        return Task.FromResult(new CommandResponse
         {
             Id = request.Id,
-            Success = true,
-            Message = "Prefill cancelled",
-            CompletedAt = DateTime.UtcNow
-        };
+            Success = snapshot != null,
+            Data = snapshot,
+            Error = snapshot == null ? "operation-not-found" : null,
+            ErrorCode = snapshot == null ? "operation-not-found" : null
+        });
     }
 
     private CommandResponse HandleProvideCredential(CommandRequest request)
@@ -562,7 +603,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             };
         }
 
-        if (_isLoggingIn)
+        if (LoginRunning)
         {
             return new CommandResponse
             {
@@ -577,22 +618,26 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         {
             return new CommandResponse { Id = request.Id, Error = "Active runs are still draining." };
         }
-        if (_api != null) CleanupApiInstance();
-        _progress.OnLog(LogLevel.Info, "Starting non-interactive auto-login from imported credentials...");
-        _isLoggingIn = true;
-
-        _loginCts?.Dispose();
-        _loginCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-        var loginCts = _loginCts;
-        var loginGeneration = Interlocked.Increment(ref _loginGeneration);
-
         var api = new XboxPrefillApi(
             _authProvider,
             _progress,
             _budget,
             _protocol.MaxConcurrentRequests,
             _clock);
-        _api = api;
+        long loginGeneration;
+        CancellationTokenSource loginCts;
+        lock (_loginLock)
+        {
+            loginGeneration = Interlocked.Increment(ref _loginGeneration);
+            if (_api != null) CleanupApiInstance();
+            _progress.OnLog(LogLevel.Info, "Starting non-interactive auto-login from imported credentials...");
+            _isLoggingIn = true;
+
+            _loginCts?.Dispose();
+            _loginCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            loginCts = _loginCts;
+            _api = api;
+        }
 
         var refreshToken = payload.RefreshToken;
         var deviceKey = payload.DeviceKeyPkcs8;
@@ -603,50 +648,70 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             {
                 await api.InitializeWithImportAsync(refreshToken, deviceKey, loginCts.Token);
 
-                if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                lock (_loginLock)
                 {
-                    _progress.OnLog(LogLevel.Info, "Auto-login superseded by logout - discarding orphaned session");
-                    DisposeOrphanedApi(api);
-                    return;
-                }
+                    if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                    {
+                        _progress.OnLog(LogLevel.Info, "Auto-login superseded by logout - discarding orphaned session");
+                        DisposeOrphanedApi(api);
+                        return;
+                    }
 
-                _isLoggedIn = true;
-                _authLost = false;
-                _isLoggingIn = false;
+                    _isLoggedIn = true;
+                    _authLost = false;
+                    _isLoggingIn = false;
+                }
                 _progress.OnLog(LogLevel.Info, "Auto-login successful - commands now available");
 
                 await BroadcastStatusAsync("logged-in", "Authenticated and ready for commands", api.DisplayName);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (loginCts.IsCancellationRequested)
             {
-                _progress.OnLog(LogLevel.Info, "Auto-login cancelled");
+                _progress.OnLog(LogLevel.Info, "Auto-login canceled");
                 if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                 {
                     DisposeOrphanedApi(api);
                     return;
                 }
-                _isLoggingIn = false;
-                CleanupApiInstance();
-                await BroadcastStatusAsync("awaiting-login", "Auto-login cancelled - ready for new attempt");
+                await BroadcastStatusAsync("awaiting-login", "Auto-login canceled - ready for new attempt");
+                lock (_loginLock)
+                {
+                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                        CleanupApiInstance();
+                }
             }
             catch (Exception ex)
             {
                 _progress.OnLog(LogLevel.Error, $"Auto-login failed: {ex.Message}");
-                if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                var failurePush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (_loginLock)
                 {
-                    DisposeOrphanedApi(api);
-                    return;
+                    if (loginGeneration != Interlocked.Read(ref _loginGeneration))
+                    {
+                        DisposeOrphanedApi(api);
+                        return;
+                    }
+                    // Marks this sign-in over, so a new one may start during the push and own the cleanup.
+                    Interlocked.Exchange(ref _failedLoginGeneration, loginGeneration);
+                    _failurePush = failurePush.Task;
                 }
-                _isLoggingIn = false;
-                CleanupApiInstance();
-                await BroadcastStatusAsync("awaiting-login", $"Auto-login failed: {ex.Message}");
+                await BroadcastStatusAsync("awaiting-login", $"Auto-login failed: {ex.Message}", errorCode: "login-failed");
+                failurePush.SetResult();
+                lock (_loginLock)
+                {
+                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                        CleanupApiInstance();
+                }
             }
             finally
             {
-                if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                lock (_loginLock)
                 {
-                    _loginCts?.Dispose();
-                    _loginCts = null;
+                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                    {
+                        _loginCts?.Dispose();
+                        _loginCts = null;
+                    }
                 }
             }
         }, loginCts.Token);
@@ -668,6 +733,9 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             Success = true,
             Data = new StatusData
             {
+                // Read before IsLoggedIn: a login that succeeds sets _isLoggedIn before it clears _isLoggingIn, so a
+                // reply never says neither while a login is succeeding.
+                IsLoggingIn = _isLoggingIn,
                 IsLoggedIn = _isLoggedIn,
                 IsInitialized = _api?.IsInitialized ?? false,
                 IsPrefilling = _prefillOperation.IsRunning,
@@ -837,11 +905,14 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                         active.TryChooseTerminal("failed", "auth-lost");
                         _prefillOperation.Cancel(active.OperationId, _protocol.DaemonInstanceId);
                     }
+                    // Xbox Live refused these tokens before their stored expiry, so the next login must mint new ones.
+                    // No api exists when a run executes through the injected executor, which EnsureLoggedIn accepts.
+                    api?.ExpireTokens();
                     throw;
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
-                    run.TryChooseTerminal("cancelled");
+                    run.TryChooseTerminal("canceled");
                     throw;
                 }
                 catch (Exception ex)
@@ -868,6 +939,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             Id = request.Id,
             Success = admission.Accepted || admission.Replayed,
             Error = admission.Error,
+            ErrorCode = admission.Error,
             Data = admission.Operation == null ? null : new PrefillStart
             {
                 RunId = request.Id,
@@ -918,7 +990,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         AlreadyUpToDate = snapshot.CachedApps,
         FailedApps = snapshot.FailedApps,
         SkippedApps = snapshot.SkippedApps,
-        CancelledApps = snapshot.CancelledApps,
+        CanceledApps = snapshot.CanceledApps,
         TotalBytesTransferred = snapshot.BytesTransferred,
         CurrentItem = snapshot.CurrentItem
     };
@@ -1135,9 +1207,9 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         }
     }
 
-    private async Task BroadcastStatusAsync(string status, string message, string? displayName = null)
+    private async Task BroadcastStatusAsync(string status, string message, string? displayName = null, string? errorCode = null)
     {
-        var statusEvent = new AuthStateEvent(status, message, displayName);
+        var statusEvent = new AuthStateEvent(status, message, displayName, errorCode);
         await _socketServer.BroadcastAuthStateAsync(statusEvent);
     }
 

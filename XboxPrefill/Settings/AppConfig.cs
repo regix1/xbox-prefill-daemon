@@ -176,8 +176,8 @@ namespace XboxPrefill.Settings
             => ReadBooleanEnvironmentVariable("XBOX_DEBUG_MAPPING", defaultWhenUnset: false);
 
         /// <summary>
-        /// Reads a boolean switch from an environment variable. An unset, blank, or unrecognised value falls back to
-        /// <paramref name="defaultWhenUnset"/>. Recognises <c>1</c>/<c>true</c>/<c>yes</c>/<c>on</c> (case-insensitive)
+        /// Reads a boolean switch from an environment variable. An unset, blank, or unrecognized value falls back to
+        /// <paramref name="defaultWhenUnset"/>. Recognizes <c>1</c>/<c>true</c>/<c>yes</c>/<c>on</c> (case-insensitive)
         /// as enabled and <c>0</c>/<c>false</c>/<c>no</c>/<c>off</c> as disabled, so a default-on switch can still be
         /// turned off explicitly.
         /// </summary>
@@ -202,7 +202,7 @@ namespace XboxPrefill.Settings
         /// interactive re-login is required. Mirrors Microsoft's real ~90-day sliding refresh-token lifetime for the
         /// device-code / public-client flow, and is reported as <c>AuthExpiryUtc = lastRefresh + this</c>. This is the
         /// real token ceiling, not a policy knob (the manager's own login-validity setting is the policy); it is
-        /// exposed here only so the value can be tuned without a code change if Microsoft's behaviour shifts. Override
+        /// exposed here only so the value can be tuned without a code change if Microsoft's behavior shifts. Override
         /// with <c>XBOX_REFRESH_TOKEN_VALIDITY_DAYS</c>; clamped to 1-365; defaults to 90. Read once at startup.
         /// </summary>
         public static int RefreshTokenValidityDays { get; } =

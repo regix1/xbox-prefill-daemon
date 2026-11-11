@@ -72,7 +72,7 @@ public sealed class SocketAuthProvider : IXboxAuthProvider, IDisposable
     /// </summary>
     public void CancelPendingRequest()
     {
-        _progress.OnLog(LogLevel.Info, "Cancelling pending login challenge...");
+        _progress.OnLog(LogLevel.Info, "Canceling pending login challenge...");
         _currentChallengeId = null;
     }
 

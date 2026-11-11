@@ -57,6 +57,23 @@ namespace XboxPrefill.Handlers
         }
 
         /// <summary>
+        /// Drops the XSTS tokens after Xbox Live rejected them, in memory and in the store file, so the next login
+        /// cannot reuse them before their stored expiry. The refresh token stays, so that login mints new ones.
+        /// </summary>
+        public void ExpireTokens()
+        {
+            _loginLock.Wait();
+            try
+            {
+                if (Account == null) return;
+                Account.XboxLiveToken = null;
+                Account.UpdateToken = null;
+                Save();
+            }
+            finally { _loginLock.Release(); }
+        }
+
+        /// <summary>
         /// True when a long-lived MSA refresh token is present. This token (not the short-lived XSTS
         /// tokens) is the real login bound — it slides ~90 days, so as long as it is stored the daemon
         /// can re-mint XSTS tokens without an interactive login.
@@ -316,6 +333,7 @@ namespace XboxPrefill.Handlers
         {
             var interval = TimeSpan.FromSeconds(Math.Max(deviceCode.Interval, 1));
             var deadline = DateTimeOffset.UtcNow.AddSeconds(deviceCode.ExpiresIn);
+            var failedPolls = 0;
 
             while (DateTimeOffset.UtcNow < deadline)
             {
@@ -329,7 +347,27 @@ namespace XboxPrefill.Handlers
                     { "device_code", deviceCode.DeviceCode }
                 };
 
-                var token = await PostTokenFormAsync(form, cancellationToken);
+                MsaTokenResponse token;
+                try
+                {
+                    token = await PostTokenFormAsync(form, cancellationToken);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // One poll that timed out leaves the device code valid; keep polling until it expires.
+                    continue;
+                }
+                catch (HttpRequestException) when (!cancellationToken.IsCancellationRequested && failedPolls < 2)
+                {
+                    // A 5xx or a dropped connection on one poll leaves the device code valid, as a timed-out poll
+                    // does. A third in a row means the endpoint is down: let it end the sign-in naming the error,
+                    // instead of polling until the code expires and reporting a timeout.
+                    failedPolls++;
+                    continue;
+                }
+
+                failedPolls = 0;
+
                 if (token.AccessToken != null)
                 {
                     return token;
@@ -393,9 +431,21 @@ namespace XboxPrefill.Handlers
                 Content = new FormUrlEncodedContent(form)
             };
             using var response = await _client.SendAsync(request, cancellationToken);
+            // A 5xx body is an error page, not a token reply, so report the status instead of a parse error.
+            // 4xx replies carry authorization_pending, slow_down and invalid_grant, which the callers read.
+            if ((int)response.StatusCode >= 500) response.EnsureSuccessStatusCode();
 
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            var token = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.MsaTokenResponse, cancellationToken);
+            MsaTokenResponse? token;
+            try
+            {
+                token = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.MsaTokenResponse, cancellationToken);
+            }
+            catch (JsonException ex) when (!response.IsSuccessStatusCode)
+            {
+                // A 4xx error page is not a token reply; counting it as a failed poll lets the three-in-a-row rule end the sign-in naming the status.
+                throw new HttpRequestException($"Token endpoint answered {(int)response.StatusCode} with a body that is not a token reply", ex, response.StatusCode);
+            }
             return token ?? new MsaTokenResponse();
         }
 

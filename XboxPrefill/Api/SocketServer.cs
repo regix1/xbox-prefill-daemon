@@ -336,21 +336,30 @@ public sealed class SocketServer : IAsyncDisposable
 
     private async Task SendEventToClientInternalAsync<T>(ConnectedClient client, T eventData, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrEmpty(_sharedSecret) && !client.IsAuthenticated) { return; }
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(4));
-        cancellationToken = deadline.Token;
         try
         {
-            await client.SendLock.WaitAsync(cancellationToken);
+            try
+            {
+                await client.SendLock.WaitAsync(deadline.Token);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The caller gave up before a byte was written, so the stream is intact and the client stays connected.
+                return;
+            }
+
             try
             {
                 var json = JsonSerializer.Serialize(eventData, typeInfo);
                 var bytes = Encoding.UTF8.GetBytes(json);
 
                 var stream = client.Stream;
-                await stream.WriteAsync(BitConverter.GetBytes(bytes.Length), cancellationToken);
-                await stream.WriteAsync(bytes, cancellationToken);
-                await stream.FlushAsync(cancellationToken);
+                await stream.WriteAsync(BitConverter.GetBytes(bytes.Length), deadline.Token);
+                await stream.WriteAsync(bytes, deadline.Token);
+                await stream.FlushAsync(deadline.Token);
             }
             finally
             {

@@ -107,7 +107,7 @@ public sealed class PrefillRun : IPrefillProgress
             Name = app.Name,
             State = "completed",
             Result = outcome,
-            Reason = outcome == "skipped" ? "skippedOverlap" : null,
+            Reason = outcome == "skipped" ? "skippedOverlap" : app.Reason,
             TotalBytes = app.TotalBytes,
             CacheRevision = app.CacheRevision,
             BytesTransferred = _bytes.GetValueOrDefault(app.AppId)

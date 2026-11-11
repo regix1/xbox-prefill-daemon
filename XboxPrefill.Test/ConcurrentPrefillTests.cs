@@ -52,19 +52,20 @@ public sealed class ConcurrentPrefillTests
             var full = await commands.HandleCommandAsync(Start("D", protocol), CancellationToken.None);
             Assert.False(full.Success);
             Assert.Equal("run-limit", full.Error);
+            Assert.Equal("run-limit", full.ErrorCode);
             Assert.True((await commands.HandleCommandAsync(Start("A", protocol), CancellationToken.None)).Success);
             Assert.False((await commands.HandleCommandAsync(new CommandRequest { Type = "cancel-prefill" }, CancellationToken.None)).Success);
             var wrong = Cancel("A", protocol);
             wrong.Parameters!["daemonInstanceId"] = Guid.NewGuid().ToString();
             Assert.False((await commands.HandleCommandAsync(wrong, CancellationToken.None)).Success);
             Assert.True((await commands.HandleCommandAsync(Cancel("A", protocol), CancellationToken.None)).Success);
-            await http.Get("A").Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.False(http.Get("B").Cancelled.Task.IsCompleted);
-            Assert.False(http.Get("C").Cancelled.Task.IsCompleted);
+            await http.Get("A").Canceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.False(http.Get("B").Canceled.Task.IsCompleted);
+            Assert.False(http.Get("C").Canceled.Task.IsCompleted);
             http.Get("B").Release.TrySetResult();
             http.Get("C").Release.TrySetResult();
             var owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface).GetField("_prefillOperation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(commands)!;
-            await Task.WhenAll(owner.WaitAsync("A"), owner.WaitAsync("B"), owner.WaitAsync("C")).WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
             Assert.Equal("completed", owner.GetOperation("B")!.State);
             Assert.Equal("completed", owner.GetOperation("C")!.State);
             await commands.StopAsync();
@@ -74,7 +75,7 @@ public sealed class ConcurrentPrefillTests
                 Parameters = new() { ["operationId"] = "A", ["daemonInstanceId"] = protocol.DaemonInstanceId }
             }, CancellationToken.None);
             var operation = Assert.IsType<OperationPage>(page.Data);
-            Assert.Equal("cancelled", operation.Operation.State);
+            Assert.Equal("canceled", operation.Operation.State);
             Assert.Equal(4, operation.Operation.BytesTransferred);
             Assert.Equal(0, http.Active);
         }
@@ -96,6 +97,15 @@ public sealed class ConcurrentPrefillTests
 
         Assert.False(response.Success);
         Assert.Equal("daemon-outdated", response.ErrorCode);
+    }
+
+    internal static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!condition())
+        {
+            await Task.Delay(10, timeout.Token);
+        }
     }
 
     internal static CommandRequest Start(string id, PrefillProtocol protocol) => new()
@@ -142,7 +152,7 @@ public sealed class ConcurrentPrefillTests
         private int _disposed;
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource Cancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Canceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Body(Action enter, Action exit) { _enter = enter; _exit = exit; }
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
@@ -151,7 +161,7 @@ public sealed class ConcurrentPrefillTests
             if (read > 2) return 0;
             Entered.TrySetResult();
             try { await Release.Task.WaitAsync(cancellationToken); }
-            catch (OperationCanceledException) { Cancelled.TrySetResult(); throw; }
+            catch (OperationCanceledException) { Canceled.TrySetResult(); throw; }
             buffer.Span[..4].Clear();
             return 4;
         }

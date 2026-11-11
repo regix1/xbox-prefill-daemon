@@ -79,9 +79,12 @@ namespace XboxPrefill
         /// <summary>Drops the in-memory MSA/XSTS token state. See <see cref="XboxAccountManager.ClearAccount"/>.</summary>
         public void ClearAccount() => _accountManager.ClearAccount();
 
-        public async Task InitializeAsync()
+        /// <summary>Drops the XSTS tokens Xbox Live rejected. See <see cref="XboxAccountManager.ExpireTokens"/>.</summary>
+        public void ExpireTokens() => _accountManager.ExpireTokens();
+
+        public async Task InitializeAsync(CancellationToken cancellationToken)
         {
-            await _accountManager.LoginAsync();
+            await _accountManager.LoginAsync(cancellationToken: cancellationToken);
         }
 
         /// <summary>
@@ -149,7 +152,7 @@ namespace XboxPrefill
                 AppInfo? app = null;
                 try
                 {
-                    // Resolve from the owned library, or synthesise an AppInfo for an appIds entry missing from it.
+                    // Resolve from the owned library, or synthesize an AppInfo for an appIds entry missing from it.
                     app = ownedById.TryGetValue(appId, out var owned)
                         ? new AppInfo { AppId = appId, Title = owned.Title, Pfn = owned.Pfn, LastTimePlayed = owned.LastTimePlayed }
                         : new AppInfo { AppId = appId, Title = appId };
@@ -178,7 +181,13 @@ namespace XboxPrefill
                     _prefillSummaryResult.FailedApps++;
 
                     _progress.OnAppCompleted(
-                        new AppDownloadInfo { AppId = app?.AppId ?? appId, Name = appName, TotalBytes = 0 },
+                        new AppDownloadInfo
+                        {
+                            AppId = app?.AppId ?? appId,
+                            Name = appName,
+                            TotalBytes = 0,
+                            Reason = e is CacheDomainMissingException ? "cache-domain-missing" : null
+                        },
                         AppDownloadResult.Failed);
                 }
             }
@@ -223,17 +232,18 @@ namespace XboxPrefill
         /// <summary>
         /// Intersects Microsoft's public "most played" storefront ranking with the account's owned/Game Pass
         /// library (only entitled titles are actually downloadable), ordered by that external rank. Falls
-        /// back to every owned game - loudly logged, never silently - if the ranking is unavailable or none
-        /// of it matches anything owned, since "Top" must never silently prefill zero games.
+        /// back to the first owned games, up to the Top count - loudly logged, never silently - if the ranking is
+        /// unavailable or none of it matches anything owned, since "Top" must never silently prefill zero games.
         /// </summary>
         private async Task<List<string>> SelectTopTitleAppIdsAsync(List<AppInfo> allOwnedGames, CancellationToken cancellationToken)
         {
             using var permit = await _run.AcquireAsync(cancellationToken);
-            var trendingProductIds = await _trendingTitlesProvider.GetTrendingProductIdsAsync(_run.Options.TopCount ?? AppConfig.TopTitlesLimit, cancellationToken);
+            var topCount = _run.Options.TopCount ?? AppConfig.TopTitlesLimit;
+            var trendingProductIds = await _trendingTitlesProvider.GetTrendingProductIdsAsync(topCount, cancellationToken);
             if (trendingProductIds.Count == 0)
             {
-                _progress.OnLog(LogLevel.Warning, "Could not retrieve Microsoft's most-played games list; falling back to all owned games for the \"Top\" prefill.");
-                return allOwnedGames.Select(e => e.AppId).ToList();
+                _progress.OnLog(LogLevel.Warning, $"Could not retrieve Microsoft's most-played games list; falling back to the first {topCount} owned games for the \"Top\" prefill.");
+                return allOwnedGames.Select(e => e.AppId).Take(topCount).ToList();
             }
 
             var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -250,8 +260,8 @@ namespace XboxPrefill
 
             if (rankedOwnedAppIds.Count == 0)
             {
-                _progress.OnLog(LogLevel.Warning, "None of Microsoft's currently most-played games are in your owned/Game Pass library; falling back to all owned games for the \"Top\" prefill.");
-                return allOwnedGames.Select(e => e.AppId).ToList();
+                _progress.OnLog(LogLevel.Warning, $"None of Microsoft's currently most-played games are in your owned/Game Pass library; falling back to the first {topCount} owned games for the \"Top\" prefill.");
+                return allOwnedGames.Select(e => e.AppId).Take(topCount).ToList();
             }
 
             return rankedOwnedAppIds;
@@ -389,14 +399,6 @@ namespace XboxPrefill
             CancellationToken cancellationToken = default)
         {
             return await _manifestHandler.ResolvePackageAsync(app, cancellationToken);
-        }
-
-        public async Task<long> GetAppDownloadSizeAsync(
-            AppInfo app,
-            CancellationToken cancellationToken = default)
-        {
-            var manifest = await _manifestHandler.ResolvePackageAsync(app, cancellationToken);
-            return manifest.QueuedRequests.Sum(e => (long)e.DownloadSizeBytes);
         }
 
         public void Dispose()

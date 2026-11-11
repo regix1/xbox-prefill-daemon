@@ -147,6 +147,36 @@ public sealed class CacheStatusTests
     }
 
     [Fact]
+    public async Task StatusSaysWhetherALoginRuns()
+    {
+        var protocol = new PrefillProtocol(1, "1");
+        await using var commands = new SocketCommandInterface(
+            0,
+            protocol,
+            (_, _) => Task.CompletedTask,
+            new CacheStatusClock(StartTime));
+        var loggingIn = typeof(SocketCommandInterface).GetField("_isLoggingIn", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        async Task<JsonElement> ReadStatusAsync()
+        {
+            var response = await commands.HandleCommandAsync(
+                new CommandRequest { Id = "status", Type = "status" },
+                CancellationToken.None);
+            var json = JsonSerializer.Serialize(
+                Assert.IsType<StatusData>(response.Data),
+                DaemonSerializationContext.Default.StatusData);
+            Assert.True(JsonDocument.Parse(json).RootElement.TryGetProperty("isLoggingIn", out var value), json);
+            return value;
+        }
+
+        loggingIn.SetValue(commands, true);
+        Assert.True((await ReadStatusAsync()).GetBoolean());
+
+        loggingIn.SetValue(commands, false);
+        Assert.False((await ReadStatusAsync()).GetBoolean());
+    }
+
+    [Fact]
     public async Task DeadlineKeepsCompletedRowAndCancelsHeldHttp()
     {
         var clock = new CacheStatusClock(StartTime);
@@ -179,7 +209,7 @@ public sealed class CacheStatusTests
                 Assert.Equal(CacheReason.DeadlineReached, timedOut.Reason);
             });
         Assert.Null(result.Message);
-        await fixture.Http.HeldCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await fixture.Http.HeldCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(0, fixture.Http.Active);
     }
 
@@ -207,7 +237,7 @@ public sealed class CacheStatusTests
         Assert.Null(app.Reason);
         Assert.Null(result.Version);
         Assert.Equal("Checked 1 apps", result.Message);
-        await fixture.Http.HeldCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await fixture.Http.HeldCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(0, fixture.Http.Active);
     }
 
@@ -228,7 +258,7 @@ public sealed class CacheStatusTests
         clock.Advance(TimeSpan.FromSeconds(8));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inspection);
-        await fixture.Http.HeldCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await fixture.Http.HeldCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(0, fixture.Http.Active);
     }
 
@@ -353,6 +383,65 @@ public sealed class CacheStatusTests
         {
             await commands.StopAsync();
             SetField(commands, "_api", null);
+            Environment.SetEnvironmentVariable(socketSecretVariable, originalSecret);
+        }
+    }
+
+    [Fact]
+    public async Task CanceledPushLeavesTheWaitingClientConnected()
+    {
+        const string socketSecretVariable = "PREFILL_SOCKET_SECRET";
+        var originalSecret = Environment.GetEnvironmentVariable(socketSecretVariable);
+        Environment.SetEnvironmentVariable(socketSecretVariable, null);
+        var port = GetUnusedTcpPort();
+        await using var commands = new SocketCommandInterface(port, new PrefillProtocol(1, "1"), execute: null);
+
+        try
+        {
+            await commands.StartAsync();
+            var server = (SocketServer)typeof(SocketCommandInterface)
+                .GetField("_socketServer", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(commands)!;
+            var clients = (System.Collections.IDictionary)typeof(SocketServer)
+                .GetField("_clients", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(server)!;
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
+            var connected = clients.Values.Cast<object>().Single();
+            var sendLock = (SemaphoreSlim)connected.GetType().GetProperty("SendLock")!.GetValue(connected)!;
+            var stream = client.GetStream();
+
+            // Holding the send lock keeps the push waiting; the cancel lands well inside the 4 s send deadline.
+            sendLock.Wait();
+            var held = true;
+            try
+            {
+                using var cancel = new CancellationTokenSource();
+                var push = server.BroadcastCredentialChallengeAsync(
+                    new CredentialChallengeEvent(SecureCredentialExchange.CreateChallenge("device-code", "https://www.microsoft.com/link", "TESTCODE")),
+                    cancel.Token);
+                cancel.Cancel();
+                await push.WaitAsync(TimeSpan.FromSeconds(2));
+
+                sendLock.Release();
+                held = false;
+            }
+            finally
+            {
+                if (held) sendLock.Release();
+            }
+
+            await server.BroadcastCredentialChallengeAsync(
+                new CredentialChallengeEvent(SecureCredentialExchange.CreateChallenge("device-code", "https://www.microsoft.com/link", "TESTCODE")),
+                CancellationToken.None);
+            using var frame = await ReadFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal("credential-challenge", frame.RootElement.GetProperty("type").GetString());
+            Assert.Equal(1, clients.Count);
+        }
+        finally
+        {
+            await commands.StopAsync();
             Environment.SetEnvironmentVariable(socketSecretVariable, originalSecret);
         }
     }
@@ -510,7 +599,7 @@ public sealed class CacheStatusTests
         private int _requests;
 
         public TaskCompletionSource HeldStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource HeldCancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource HeldCanceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Active => Volatile.Read(ref _active);
         public int Requests => Volatile.Read(ref _requests);
 
@@ -530,7 +619,7 @@ public sealed class CacheStatusTests
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
-                    HeldCancelled.TrySetResult();
+                    HeldCanceled.TrySetResult();
                     throw;
                 }
                 finally
@@ -604,6 +693,599 @@ public sealed class CacheStatusTests
 
         public void CancelPendingRequest()
         {
+        }
+    }
+
+    [Collection("XboxAccountFile")]
+    public sealed class LoginFailurePush : IDisposable
+    {
+        private const string SocketSecretVariable = "PREFILL_SOCKET_SECRET";
+        private static readonly string AccountPath = XboxPrefill.Settings.AppConfig.AccountSettingsStorePath;
+        private readonly string? _originalSecret;
+        private readonly string? _originalAccountContent;
+        private readonly int _port = GetUnusedTcpPort();
+        private readonly SocketCommandInterface _commands;
+
+        public LoginFailurePush()
+        {
+            _originalSecret = Environment.GetEnvironmentVariable(SocketSecretVariable);
+            Environment.SetEnvironmentVariable(SocketSecretVariable, null);
+            _originalAccountContent = File.Exists(AccountPath) ? File.ReadAllText(AccountPath) : null;
+            _commands = new SocketCommandInterface(_port, new PrefillProtocol(1, "1"), execute: null);
+        }
+
+        public void Dispose()
+        {
+            Task.Run(async () =>
+            {
+                // A sign-in still running when the account file is restored would write over it.
+                for (var waited = 0; waited < 5000; waited += 50)
+                {
+                    var reply = await _commands.HandleCommandAsync(
+                        new CommandRequest { Id = "status", Type = "status" },
+                        CancellationToken.None);
+                    if (!((StatusData)reply.Data!).IsLoggingIn) break;
+                    await Task.Delay(50);
+                }
+
+                await _commands.StopAsync();
+                await _commands.DisposeAsync();
+            }).GetAwaiter().GetResult();
+
+            if (_originalAccountContent != null)
+            {
+                File.WriteAllText(AccountPath, _originalAccountContent);
+            }
+            else
+            {
+                File.Delete(AccountPath);
+            }
+
+            Environment.SetEnvironmentVariable(SocketSecretVariable, _originalSecret);
+        }
+
+        [Fact]
+        public async Task StatusSaysASignInRunsUntilItsFailureIsPushed()
+        {
+            async Task<bool> ReadIsLoggingInAsync()
+            {
+                var response = await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "status", Type = "status" },
+                    CancellationToken.None);
+                var json = JsonSerializer.Serialize(
+                    Assert.IsType<StatusData>(response.Data),
+                    DaemonSerializationContext.Default.StatusData);
+                return JsonDocument.Parse(json).RootElement.GetProperty("isLoggingIn").GetBoolean();
+            }
+
+            // An expired session with an unreadable device key fails the sign-in with no network call.
+            File.WriteAllText(AccountPath, JsonSerializer.Serialize(new XboxAccount
+            {
+                RefreshToken = "test-refresh-token",
+                RefreshTokenIssuedUtc = DateTime.UtcNow,
+                DisplayName = "test-gamertag",
+                Xuid = "test-xuid",
+                DeviceKeyPkcs8 = "not-base64!",
+                XboxLiveToken = "test-xbl-token",
+                XboxLiveUhs = "test-xbl-uhs",
+                XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1),
+                UpdateToken = "test-update-token",
+                UpdateUhs = "test-update-uhs",
+                UpdateExpiresAt = DateTime.UtcNow.AddHours(-1)
+            }, XboxPrefill.SerializationContext.Default.XboxAccount));
+            await _commands.StartAsync();
+
+            var server = typeof(SocketCommandInterface)
+                .GetField("_socketServer", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(_commands)!;
+            var clients = (System.Collections.IDictionary)server.GetType()
+                .GetField("_clients", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(server)!;
+            using var clientA = new TcpClient();
+            await clientA.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
+            var connectedA = clients.Values.Cast<object>().Single();
+            var sendLock = (SemaphoreSlim)connectedA.GetType().GetProperty("SendLock")!.GetValue(connectedA)!;
+            using var clientB = new TcpClient();
+            await clientB.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 2);
+            var streamB = clientB.GetStream();
+
+            // Holding A's send lock keeps the failure push waiting on A after B already has it.
+            // Released well inside the 4 s send deadline, which would close A.
+            sendLock.Wait();
+            var held = true;
+            try
+            {
+                await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login", Type = "login" },
+                    CancellationToken.None);
+
+                using var pushStarted = new CancellationTokenSource(TimeSpan.FromSeconds(1.5));
+                string? errorCode = null;
+                while (errorCode != "login-failed")
+                {
+                    using var frame = await ReadFrameAsync(streamB).WaitAsync(pushStarted.Token);
+                    var root = frame.RootElement;
+                    errorCode = root.GetProperty("type").GetString() == "auth-state"
+                        && root.GetProperty("data").TryGetProperty("errorCode", out var code)
+                            ? code.GetString()
+                            : null;
+                }
+
+                Assert.True(await ReadIsLoggingInAsync());
+
+                sendLock.Release();
+                held = false;
+
+                var stillLoggingIn = true;
+                for (var waited = 0; stillLoggingIn && waited < 2000; waited += 50)
+                {
+                    await Task.Delay(50);
+                    stillLoggingIn = await ReadIsLoggingInAsync();
+                }
+
+                Assert.False(stillLoggingIn);
+            }
+            finally
+            {
+                if (held) sendLock.Release();
+            }
+        }
+
+        [Fact]
+        public async Task CancelDuringTheFailurePushKeepsTheFailure()
+        {
+            // An expired session with an unreadable device key fails the sign-in with no network call.
+            File.WriteAllText(AccountPath, JsonSerializer.Serialize(new XboxAccount
+            {
+                RefreshToken = "test-refresh-token",
+                RefreshTokenIssuedUtc = DateTime.UtcNow,
+                DisplayName = "test-gamertag",
+                Xuid = "test-xuid",
+                DeviceKeyPkcs8 = "not-base64!",
+                XboxLiveToken = "test-xbl-token",
+                XboxLiveUhs = "test-xbl-uhs",
+                XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1),
+                UpdateToken = "test-update-token",
+                UpdateUhs = "test-update-uhs",
+                UpdateExpiresAt = DateTime.UtcNow.AddHours(-1)
+            }, XboxPrefill.SerializationContext.Default.XboxAccount));
+            await _commands.StartAsync();
+
+            var server = typeof(SocketCommandInterface)
+                .GetField("_socketServer", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(_commands)!;
+            var clients = (System.Collections.IDictionary)server.GetType()
+                .GetField("_clients", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(server)!;
+            using var clientA = new TcpClient();
+            await clientA.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
+            var connectedA = clients.Values.Cast<object>().Single();
+            var sendLock = (SemaphoreSlim)connectedA.GetType().GetProperty("SendLock")!.GetValue(connectedA)!;
+            using var clientB = new TcpClient();
+            await clientB.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 2);
+            var streamB = clientB.GetStream();
+
+            // Holding A's send lock keeps the failure push waiting on A while the cancel lands.
+            // Released well inside the 4 s send deadline, which would close A.
+            sendLock.Wait();
+            var held = true;
+            try
+            {
+                await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login", Type = "login" },
+                    CancellationToken.None);
+
+                using var pushStarted = new CancellationTokenSource(TimeSpan.FromSeconds(1.5));
+                string? errorCode = null;
+                while (errorCode != "login-failed")
+                {
+                    using var frame = await ReadFrameAsync(streamB).WaitAsync(pushStarted.Token);
+                    var root = frame.RootElement;
+                    errorCode = root.GetProperty("type").GetString() == "auth-state"
+                        && root.GetProperty("data").TryGetProperty("errorCode", out var code)
+                            ? code.GetString()
+                            : null;
+                }
+
+                var cancel = _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "cancel-login", Type = "cancel-login" },
+                    CancellationToken.None);
+                await Task.Delay(100);
+                // The reply waits for the failure push to reach A, so A reads the push before the reply.
+                Assert.False(cancel.IsCompleted, "The cancel answered before the failure push reached every client.");
+                sendLock.Release();
+                held = false;
+                var response = await cancel.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Equal("No login in progress", response.Message);
+
+                // A later auth-state without the failure code would replace the failure reason.
+                using var quiet = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                try
+                {
+                    while (true)
+                    {
+                        using var frame = await ReadFrameAsync(streamB).WaitAsync(quiet.Token);
+                        var root = frame.RootElement;
+                        if (root.GetProperty("type").GetString() != "auth-state") continue;
+                        Assert.True(
+                            root.GetProperty("data").TryGetProperty("errorCode", out var code)
+                                && code.GetString() == "login-failed",
+                            frame.RootElement.GetRawText());
+                    }
+                }
+                catch (OperationCanceledException) when (quiet.IsCancellationRequested)
+                {
+                }
+            }
+            finally
+            {
+                if (held) sendLock.Release();
+            }
+        }
+
+        [Fact]
+        public async Task CancelBesideAFailingSignInSendsOneEnding()
+        {
+            // An expired session with an unreadable device key fails the sign-in with no network call.
+            File.WriteAllText(AccountPath, JsonSerializer.Serialize(new XboxAccount
+            {
+                RefreshToken = "test-refresh-token",
+                RefreshTokenIssuedUtc = DateTime.UtcNow,
+                DisplayName = "test-gamertag",
+                Xuid = "test-xuid",
+                DeviceKeyPkcs8 = "not-base64!",
+                XboxLiveToken = "test-xbl-token",
+                XboxLiveUhs = "test-xbl-uhs",
+                XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1),
+                UpdateToken = "test-update-token",
+                UpdateUhs = "test-update-uhs",
+                UpdateExpiresAt = DateTime.UtcNow.AddHours(-1)
+            }, XboxPrefill.SerializationContext.Default.XboxAccount));
+
+            // The failure arm parks on its log line before it checks its generation, and the cancel
+            // parks on its log line after it found a sign-in running.
+            var failureLine = new HeldLine("[ERROR] Login failed:");
+            var cancelLine = new HeldLine("Canceling login...");
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var progress = typeof(SocketCommandInterface).GetField("_progress", flags)!.GetValue(_commands)!;
+            progress.GetType().GetField("_logSink", flags)!.SetValue(progress, new DaemonLogSink(line =>
+            {
+                failureLine.Write(line);
+                cancelLine.Write(line);
+            }));
+            await _commands.StartAsync();
+
+            var server = typeof(SocketCommandInterface).GetField("_socketServer", flags)!.GetValue(_commands)!;
+            var clients = (System.Collections.IDictionary)server.GetType().GetField("_clients", flags)!.GetValue(server)!;
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
+            var stream = client.GetStream();
+
+            var endings = new List<string>();
+            // A read that outlives one wait keeps its frame for the next wait.
+            Task<JsonDocument>? pendingRead = null;
+            async Task ReadEndingsAsync(TimeSpan wait, bool stopAtFailure)
+            {
+                using var deadline = new CancellationTokenSource(wait);
+                try
+                {
+                    while (true)
+                    {
+                        pendingRead ??= ReadFrameAsync(stream);
+                        using var frame = await pendingRead.WaitAsync(deadline.Token);
+                        pendingRead = null;
+                        var root = frame.RootElement;
+                        if (root.GetProperty("type").GetString() != "auth-state") continue;
+                        var authState = root.GetProperty("data");
+                        if (authState.GetProperty("state").GetString() != "awaiting-login") continue;
+                        var failed = authState.TryGetProperty("errorCode", out var code) && code.GetString() == "login-failed";
+                        endings.Add(authState.GetRawText());
+                        if (failed && stopAtFailure) return;
+                    }
+                }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+                {
+                }
+            }
+
+            try
+            {
+                await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login", Type = "login" },
+                    CancellationToken.None);
+                await failureLine.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                var cancel = Task.Run(() => _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "cancel-login", Type = "cancel-login" },
+                    CancellationToken.None));
+                await cancelLine.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                failureLine.Gate.TrySetResult();
+                await ReadEndingsAsync(TimeSpan.FromMilliseconds(500), stopAtFailure: true);
+                cancelLine.Gate.TrySetResult();
+                await cancel.WaitAsync(TimeSpan.FromSeconds(5));
+                await ReadEndingsAsync(TimeSpan.FromSeconds(1), stopAtFailure: false);
+
+                // A second ending would replace the first on the manager's card.
+                Assert.Single(endings);
+            }
+            finally
+            {
+                failureLine.Gate.TrySetResult();
+                cancelLine.Gate.TrySetResult();
+            }
+        }
+
+        [Fact]
+        public async Task LoginDuringTheFailurePushStartsANewSignIn()
+        {
+            // An expired session with an unreadable device key fails the sign-in with no network call.
+            var account = JsonSerializer.Serialize(new XboxAccount
+            {
+                RefreshToken = "test-refresh-token",
+                RefreshTokenIssuedUtc = DateTime.UtcNow,
+                DisplayName = "test-gamertag",
+                Xuid = "test-xuid",
+                DeviceKeyPkcs8 = "not-base64!",
+                XboxLiveToken = "test-xbl-token",
+                XboxLiveUhs = "test-xbl-uhs",
+                XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1),
+                UpdateToken = "test-update-token",
+                UpdateUhs = "test-update-uhs",
+                UpdateExpiresAt = DateTime.UtcNow.AddHours(-1)
+            }, XboxPrefill.SerializationContext.Default.XboxAccount);
+            File.WriteAllText(AccountPath, account);
+            await _commands.StartAsync();
+
+            var server = typeof(SocketCommandInterface)
+                .GetField("_socketServer", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(_commands)!;
+            var clients = (System.Collections.IDictionary)server.GetType()
+                .GetField("_clients", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(server)!;
+            using var clientA = new TcpClient();
+            await clientA.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
+            var connectedA = clients.Values.Cast<object>().Single();
+            var sendLock = (SemaphoreSlim)connectedA.GetType().GetProperty("SendLock")!.GetValue(connectedA)!;
+            using var clientB = new TcpClient();
+            await clientB.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 2);
+            var streamB = clientB.GetStream();
+
+            async Task ReadLoginFailedAsync(TimeSpan wait)
+            {
+                using var deadline = new CancellationTokenSource(wait);
+                string? errorCode = null;
+                while (errorCode != "login-failed")
+                {
+                    using var frame = await ReadFrameAsync(streamB).WaitAsync(deadline.Token);
+                    var root = frame.RootElement;
+                    errorCode = root.GetProperty("type").GetString() == "auth-state"
+                        && root.GetProperty("data").TryGetProperty("errorCode", out var code)
+                            ? code.GetString()
+                            : null;
+                }
+            }
+
+            // Holding A's send lock keeps the failure push waiting on A after B already has it.
+            // Released well inside the 4 s send deadline, which would close A.
+            sendLock.Wait();
+            var held = true;
+            try
+            {
+                await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login", Type = "login" },
+                    CancellationToken.None);
+                await ReadLoginFailedAsync(TimeSpan.FromSeconds(1.5));
+
+                File.WriteAllText(AccountPath, account);
+                var response = await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login-again", Type = "login" },
+                    CancellationToken.None);
+
+                Assert.Equal("Login started - awaiting credentials", response.Message);
+
+                sendLock.Release();
+                held = false;
+
+                // The new sign-in runs to its own outcome, which the manager waits for.
+                await ReadLoginFailedAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                if (held) sendLock.Release();
+            }
+        }
+
+        [Fact]
+        public async Task TimedOutSignInEndsAsAFailure()
+        {
+            // No account file sends the sign-in to the device-code request, which goes through a
+            // proxy that accepts the connection and never answers, so the HttpClient timeout fires.
+            File.Delete(AccountPath);
+            var proxy = new TcpListener(IPAddress.Loopback, 0);
+            proxy.Start();
+            var originalProxy = HttpClient.DefaultProxy;
+            HttpClient.DefaultProxy = new WebProxy($"http://127.0.0.1:{((IPEndPoint)proxy.LocalEndpoint).Port}");
+            try
+            {
+                await _commands.StartAsync();
+                using var client = new TcpClient();
+                await client.ConnectAsync(IPAddress.Loopback, _port);
+                var stream = client.GetStream();
+
+                await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login", Type = "login" },
+                    CancellationToken.None);
+
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                string? state = null;
+                string? errorCode = null;
+                while (state != "awaiting-login")
+                {
+                    using var frame = await ReadFrameAsync(stream).WaitAsync(deadline.Token);
+                    var root = frame.RootElement;
+                    if (root.GetProperty("type").GetString() != "auth-state") continue;
+                    var authState = root.GetProperty("data");
+                    state = authState.GetProperty("state").GetString();
+                    errorCode = authState.TryGetProperty("errorCode", out var code) ? code.GetString() : null;
+                }
+
+                Assert.Equal("login-failed", errorCode);
+            }
+            finally
+            {
+                HttpClient.DefaultProxy = originalProxy;
+                proxy.Stop();
+            }
+        }
+
+        [Fact]
+        public async Task FailedSignInCleanupLeavesANewSignInAlone()
+        {
+            XboxAccount Account(DateTime tokensExpireAt) => new()
+            {
+                RefreshToken = "test-refresh-token",
+                RefreshTokenIssuedUtc = DateTime.UtcNow,
+                DisplayName = "test-gamertag",
+                Xuid = "test-xuid",
+                DeviceKeyPkcs8 = "not-base64!",
+                XboxLiveToken = "test-xbl-token",
+                XboxLiveUhs = "test-xbl-uhs",
+                XboxLiveExpiresAt = tokensExpireAt,
+                UpdateToken = "test-update-token",
+                UpdateUhs = "test-update-uhs",
+                UpdateExpiresAt = tokensExpireAt
+            };
+
+            // An expired session with an unreadable device key fails the sign-in with no network call.
+            File.WriteAllText(AccountPath, JsonSerializer.Serialize(
+                Account(DateTime.UtcNow.AddHours(-1)), XboxPrefill.SerializationContext.Default.XboxAccount));
+            await _commands.StartAsync();
+
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var server = typeof(SocketCommandInterface).GetField("_socketServer", flags)!.GetValue(_commands)!;
+            var clients = (System.Collections.IDictionary)server.GetType().GetField("_clients", flags)!.GetValue(server)!;
+            using var clientA = new TcpClient();
+            await clientA.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
+            var connectedA = clients.Values.Cast<object>().Single();
+            var sendLock = (SemaphoreSlim)connectedA.GetType().GetProperty("SendLock")!.GetValue(connectedA)!;
+            using var clientB = new TcpClient();
+            await clientB.ConnectAsync(IPAddress.Loopback, _port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 2);
+            var streamB = clientB.GetStream();
+
+            // Holding A's send lock keeps the failure push waiting on A while the test reaches the failed api.
+            sendLock.Wait();
+            var held = true;
+            var heldLog = new HeldLog();
+            try
+            {
+                await _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login", Type = "login" },
+                    CancellationToken.None);
+
+                using var pushStarted = new CancellationTokenSource(TimeSpan.FromSeconds(1.5));
+                string? errorCode = null;
+                while (errorCode != "login-failed")
+                {
+                    using var frame = await ReadFrameAsync(streamB).WaitAsync(pushStarted.Token);
+                    var root = frame.RootElement;
+                    errorCode = root.GetProperty("type").GetString() == "auth-state"
+                        && root.GetProperty("data").TryGetProperty("errorCode", out var code)
+                            ? code.GetString()
+                            : null;
+                }
+
+                // The failed api's shutdown log parks the old task inside its cleanup.
+                var failedApi = typeof(SocketCommandInterface).GetField("_api", flags)!.GetValue(_commands)!;
+                typeof(XboxPrefillApi).GetField("_progress", flags)!.SetValue(failedApi, heldLog);
+                // An unexpired session signs in again with no network call.
+                File.WriteAllText(AccountPath, JsonSerializer.Serialize(
+                    Account(DateTime.UtcNow.AddHours(1)), XboxPrefill.SerializationContext.Default.XboxAccount));
+
+                sendLock.Release();
+                held = false;
+                await heldLog.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                var login = Task.Run(() => _commands.HandleCommandAsync(
+                    new CommandRequest { Id = "login-again", Type = "login" },
+                    CancellationToken.None));
+                await Task.WhenAny(login, Task.Delay(500));
+                heldLog.Gate.TrySetResult();
+
+                Assert.Equal("Login started - awaiting credentials", (await login.WaitAsync(TimeSpan.FromSeconds(5))).Message);
+
+                StatusData status;
+                var waited = 0;
+                do
+                {
+                    await Task.Delay(50);
+                    waited += 50;
+                    status = (StatusData)(await _commands.HandleCommandAsync(
+                        new CommandRequest { Id = "status", Type = "status" },
+                        CancellationToken.None)).Data!;
+                }
+                while ((status.IsLoggingIn || !status.IsLoggedIn) && waited < 5000);
+
+                Assert.True(status.IsLoggedIn);
+                Assert.True(status.IsInitialized);
+            }
+            finally
+            {
+                heldLog.Gate.TrySetResult();
+                if (held) sendLock.Release();
+            }
+        }
+
+        // Blocks the first log line until the gate opens; later lines pass.
+        private sealed class HeldLog : IPrefillProgress
+        {
+            private int _calls;
+
+            public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public TaskCompletionSource Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public void OnLog(LogLevel level, string message)
+            {
+                if (Interlocked.Exchange(ref _calls, 1) != 0) return;
+                Entered.TrySetResult();
+                Gate.Task.Wait(TimeSpan.FromSeconds(5));
+            }
+
+            public void OnOperationStarted(string operationName) { }
+            public void OnOperationCompleted(string operationName, TimeSpan elapsed) { }
+            public void OnAppStarted(AppDownloadInfo app) { }
+            public void OnDownloadProgress(DownloadProgressInfo progress) { }
+            public void OnAppCompleted(AppDownloadInfo app, AppDownloadResult result) { }
+            public void OnPrefillCompleted(PrefillSummary summary) { }
+            public void OnError(string message, Exception? exception = null) { }
+        }
+
+        // Blocks the first written line that contains the text until the gate opens; other lines pass.
+        private sealed class HeldLine(string text)
+        {
+            private int _held;
+
+            public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public TaskCompletionSource Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public void Write(string line)
+            {
+                if (!line.Contains(text, StringComparison.Ordinal) || Interlocked.Exchange(ref _held, 1) != 0) return;
+                Entered.TrySetResult();
+                Gate.Task.Wait(TimeSpan.FromSeconds(5));
+            }
         }
     }
 }

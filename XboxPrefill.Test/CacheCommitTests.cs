@@ -24,8 +24,8 @@ public sealed class CacheCommitTests
             File.Move(source, target, true);
         }, () =>
         {
-            run.Progress.MarkCancelling();
-            if (chooseTerminal) run.Progress.TryChooseTerminal("cancelled");
+            run.Progress.MarkCanceling();
+            if (chooseTerminal) run.Progress.TryChooseTerminal("canceled");
         });
         try
         {
@@ -50,7 +50,7 @@ public sealed class CacheCommitTests
         var run = CreateRun(budget);
         var app = new AppInfo { AppId = "A", BuildVersion = "1" };
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var cancelling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var handler = new AppInfoHandler(path, (source, target) =>
         {
@@ -67,10 +67,10 @@ public sealed class CacheCommitTests
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             cancel = Task.Run(() =>
             {
-                cancelling.TrySetResult();
-                return run.Progress.TryChooseTerminal("cancelled");
+                canceling.TrySetResult();
+                return run.Progress.TryChooseTerminal("canceled");
             });
-            await cancelling.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await canceling.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.False(cancel.IsCompleted);
             release.Set();
             Assert.True(await commit.WaitAsync(TimeSpan.FromSeconds(10)));
@@ -85,7 +85,7 @@ public sealed class CacheCommitTests
             Assert.Equal("success", run.Progress.GetPage().Items.Single().Result);
             Assert.Equal(1, run.Progress.Snapshot.CompletedApps);
             Assert.Equal(8, run.Progress.Snapshot.BytesTransferred);
-            Assert.Equal("cancelled", run.Progress.Snapshot.State);
+            Assert.Equal("canceled", run.Progress.Snapshot.State);
         }
         finally
         {
@@ -120,7 +120,7 @@ public sealed class CacheCommitTests
         {
             Assert.True((await commands.HandleCommandAsync(ConcurrentPrefillTests.Start("A", protocol), CancellationToken.None)).Success);
             var owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface).GetField("_prefillOperation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(commands)!;
-            var result = await owner.WaitAsync("A").WaitAsync(TimeSpan.FromSeconds(10));
+            var result = await owner.WaitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Same(failure, result.Exception);
             var page = owner.GetOperation("A", 0, 100)!;
             Assert.Equal("failed", page.Operation.State);

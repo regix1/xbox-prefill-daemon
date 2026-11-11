@@ -60,6 +60,9 @@ public sealed class XboxPrefillApi : IDisposable
     /// <summary>Expiry (UTC) of the MSA refresh token (issued + ~90d); the real ~90d re-login bound. Null when none stamped / not logged in.</summary>
     public DateTime? AuthExpiryUtc => _xboxManager?.AuthExpiryUtc;
 
+    /// <summary>Drops the XSTS tokens Xbox Live rejected, so the next login mints new ones instead of reusing them.</summary>
+    public void ExpireTokens() => _xboxManager?.ExpireTokens();
+
     /// <summary>
     /// Initializes the API and logs into Xbox.
     /// </summary>
@@ -77,7 +80,7 @@ public sealed class XboxPrefillApi : IDisposable
         {
             BuildManager();
 
-            await _xboxManager!.InitializeAsync();
+            await _xboxManager!.InitializeAsync(cancellationToken);
             _isInitialized = true;
 
             _progress.OnOperationCompleted("Initializing Xbox connection", timer.Elapsed);
@@ -302,23 +305,28 @@ public sealed class XboxPrefillApi : IDisposable
                     game = new AppInfo { AppId = appId, Title = appId };
                 }
 
+                // The up-to-date check compares the game's current version, which only its package manifest carries.
+                PackageManifest? manifest = null;
+                try
+                {
+                    manifest = await _xboxManager.GetManifestDownloadUrlAsync(game, cancellationToken);
+                    game.BuildVersion = manifest.Version;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _progress.OnLog(LogLevel.Warning, $"Failed to get size for {game.Title}: {ex.Message}");
+                }
+
                 var isUpToDate = _xboxManager.IsAppUpToDate(game);
                 long downloadSize = 0;
 
-                if (isUpToDate != true)
+                if (manifest != null && isUpToDate != true)
                 {
-                    try
-                    {
-                        downloadSize = await _xboxManager.GetAppDownloadSizeAsync(game, cancellationToken);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        _progress.OnLog(LogLevel.Warning, $"Failed to get size for {game.Title}: {ex.Message}");
-                    }
+                    downloadSize = manifest.QueuedRequests.Sum(e => (long)e.DownloadSizeBytes);
                 }
 
                 totalDownloadSize += downloadSize;

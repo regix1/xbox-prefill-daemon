@@ -69,7 +69,7 @@ public class PrefillProgressUpdate
     public string? Reason { get; init; }
     public DateTimeOffset? StartedAt { get; init; }
     public int SkippedApps { get; init; }
-    public int CancelledApps { get; init; }
+    public int CanceledApps { get; init; }
     public RunItemSnapshot? CurrentItem { get; init; }
     [System.Text.Json.Serialization.JsonPropertyName("state")]
     public string State { get; set; } = "idle";
@@ -145,14 +145,16 @@ public class StatusData
     public IReadOnlyList<RunSnapshot> ActiveOperations { get; init; } = Array.Empty<RunSnapshot>();
     public IReadOnlyList<RunSnapshot> RecentOperations { get; init; } = Array.Empty<RunSnapshot>();
     public bool IsLoggedIn { get; init; }
+
+    /// <summary>True while a login started by <c>login</c> or <c>provide-auto-login</c> has not ended.</summary>
+    public bool IsLoggingIn { get; init; }
     public bool IsInitialized { get; init; }
     public bool IsPrefilling { get; init; }
 
     /// <summary>
-    /// UTC ISO-8601 expiry of the real login bound (the MSA refresh token, ~90d sliding) when an explicit
-    /// expiry is stored. The refresh token itself carries no persisted expiry timestamp, so this is null
-    /// unless one becomes available; <see cref="XstsExpiryUtc"/> is always populated while logged in.
-    /// Null when not logged in.
+    /// UTC ISO-8601 expiry of the real login bound (the MSA refresh token, ~90d sliding): the time the refresh
+    /// token was issued or last rotated, plus <see cref="Settings.AppConfig.RefreshTokenValidityDays"/>.
+    /// Null when not logged in, or when the stored account has no issue time (a file written by an older daemon).
     /// </summary>
     public DateTime? AuthExpiryUtc { get; init; }
 
@@ -217,6 +219,9 @@ public class AppDownloadInfo
     public long TotalBytes { get; init; }
     public int ChunkCount { get; init; }
     public string? CacheRevision { get; init; }
+
+    /// <summary>Why a failed game failed, as a typed reason the manager maps to its text; null when no cause is known.</summary>
+    public string? Reason { get; init; }
 }
 
 public class DownloadProgressInfo
@@ -276,10 +281,10 @@ public class ProgressEvent : SocketEvent<PrefillProgressUpdate>
 
 public class AuthStateEvent : SocketEvent<AuthStateData>
 {
-    public AuthStateEvent(string state, string? message = null, string? displayName = null)
+    public AuthStateEvent(string state, string? message = null, string? displayName = null, string? errorCode = null)
     {
         Type = "auth-state";
-        Data = new AuthStateData { State = state, Message = message, DisplayName = displayName };
+        Data = new AuthStateData { State = state, Message = message, DisplayName = displayName, ErrorCode = errorCode };
     }
 }
 
@@ -288,6 +293,7 @@ public class AuthStateData
     public string State { get; init; } = string.Empty;
     public string? Message { get; init; }
     public string? DisplayName { get; init; }
+    public string? ErrorCode { get; init; }
 }
 
 public enum SocketServerMode

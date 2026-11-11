@@ -46,7 +46,7 @@ public sealed class AccountRefreshTests
         public void CancelPendingRequest() { }
     }
 
-    private sealed class LoginHandler : HttpMessageHandler
+    internal sealed class LoginHandler : HttpMessageHandler
     {
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
