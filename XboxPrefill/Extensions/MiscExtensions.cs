@@ -15,21 +15,9 @@
             }
         }
 
-        [SuppressMessage("Microsoft.Security", "CA5350", Justification = "SHA1 is required by the Xbox package signing protocol")]
-        public static byte[] ComputeSha1Hash(this byte[] input)
-        {
-            return SHA1.HashData(input);
-        }
-
         public static string ToHexString(this byte[] input)
         {
             return HexMate.Convert.ToHexString(input, HexFormattingOptions.Lowercase);
-        }
-
-        //TODO see if this can be replaced with String.Format("X8"0)
-        public static string ToHexStringUpper(this byte[] input)
-        {
-            return HexMate.Convert.ToHexString(input);
         }
 
     }

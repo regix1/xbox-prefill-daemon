@@ -11,7 +11,6 @@ public sealed class SocketAuthProvider : IXboxAuthProvider, IDisposable
 {
     private readonly SocketServer _socketServer;
     private readonly IPrefillProgress _progress;
-    private string? _currentChallengeId;
     private bool _disposed;
 
     public SocketAuthProvider(SocketServer socketServer, IPrefillProgress? progress = null)
@@ -35,7 +34,6 @@ public sealed class SocketAuthProvider : IXboxAuthProvider, IDisposable
     public async Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
     {
         var challenge = SecureCredentialExchange.CreateChallenge("device-code", verificationUri, userCode);
-        _currentChallengeId = challenge.ChallengeId;
 
         _progress.OnLog(LogLevel.Info, $"Sign in at {verificationUri} and enter code: {userCode}");
 
@@ -52,7 +50,6 @@ public sealed class SocketAuthProvider : IXboxAuthProvider, IDisposable
     public async Task<CredentialChallenge> IssueAutoLoginChallengeAsync(CancellationToken cancellationToken = default)
     {
         var challenge = SecureCredentialExchange.CreateChallenge("auto-login");
-        _currentChallengeId = challenge.ChallengeId;
 
         _progress.OnLog(LogLevel.Info, "Issued auto-login challenge (awaiting encrypted refresh token + device key)");
 
@@ -73,10 +70,7 @@ public sealed class SocketAuthProvider : IXboxAuthProvider, IDisposable
     public void CancelPendingRequest()
     {
         _progress.OnLog(LogLevel.Info, "Canceling pending login challenge...");
-        _currentChallengeId = null;
     }
-
-    public string? CurrentChallengeId => _currentChallengeId;
 
     public void Dispose()
     {

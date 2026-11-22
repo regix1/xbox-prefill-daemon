@@ -125,14 +125,6 @@ namespace XboxPrefill.Handlers
         /// <summary>The device identity's public key (P-256). Exposed so a golden test can verify a produced signature.</summary>
         internal ECDsa PublicKey => _ecdsa;
 
-        /// <summary>Restores a signer from explicit P-256 private key parameters. For deterministic tests only.</summary>
-        internal static XblRequestSigner FromParameters(ECParameters parameters)
-        {
-            var ecdsa = ECDsa.Create();
-            ecdsa.ImportParameters(parameters);
-            return new XblRequestSigner(ecdsa);
-        }
-
         private static void WriteAsciiNullTerminated(MemoryStream stream, string value)
         {
             byte[] bytes = Encoding.ASCII.GetBytes(value ?? string.Empty);

@@ -68,7 +68,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         "cancel-login",
         "provide-credential",
         "provide-auto-login"
-        , "get-operation", "cancel-prefill"
+        , "get-operation", "cancel-prefill", "change-concurrency"
     };
 
     public SocketCommandInterface(string socketPath, TimeProvider? clock = null)
@@ -155,6 +155,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 "logout" => await HandleLogoutAsync(request, cancellationToken),
                 "cancel-login" => await HandleCancelLoginAsync(request),
                 "cancel-prefill" => await HandleCancelPrefillAsync(request, cancellationToken),
+                "change-concurrency" => await HandleChangeConcurrencyAsync(request, cancellationToken),
                 "provide-credential" => HandleProvideCredential(request),
                 "provide-auto-login" => await HandleProvideAutoLoginAsync(request, cancellationToken),
                 "status" => HandleStatus(request),
@@ -199,7 +200,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     private static DaemonCommandLane SelectCommandLane(CommandRequest request)
         => request.Type.ToLowerInvariant() switch
         {
-            "cancel-login" or "cancel-prefill" or "status" or "get-operation" or "shutdown"
+            "cancel-login" or "cancel-prefill" or "change-concurrency" or "status" or "get-operation" or "shutdown"
                 => DaemonCommandLane.Control,
             "get-owned-games" or "get-cdn-info" or "get-selected-apps" or
             "get-selected-apps-status" or "get-cache-info" or "check-cache-status"
@@ -458,6 +459,26 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         var instance = request.Parameters.GetValueOrDefault("daemonInstanceId") ?? string.Empty;
         _protocol.ValidateInstance(instance);
         var snapshot = _prefillOperation.Cancel(operationId, instance);
+        return Task.FromResult(new CommandResponse
+        {
+            Id = request.Id,
+            Success = snapshot != null,
+            Data = snapshot,
+            Error = snapshot == null ? "operation-not-found" : null,
+            ErrorCode = snapshot == null ? "operation-not-found" : null
+        });
+    }
+
+    private Task<CommandResponse> HandleChangeConcurrencyAsync(
+        CommandRequest request,
+        CancellationToken cancellationToken)
+    {
+        var operationId = request.Parameters?.GetValueOrDefault("operationId")
+            ?? throw new ArgumentException("operationId is required.");
+        var instance = request.Parameters.GetValueOrDefault("daemonInstanceId") ?? string.Empty;
+        _protocol.ValidateInstance(instance);
+        var limit = PrefillProtocol.ParseRequestLimit(request.Parameters.GetValueOrDefault("maxConcurrency"));
+        var snapshot = _prefillOperation.ChangeConcurrency(operationId, instance, limit, _budget);
         return Task.FromResult(new CommandResponse
         {
             Id = request.Id,
@@ -742,6 +763,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 ProtocolVersion = PrefillProtocol.Version,
                 Features = PrefillProtocol.Features
                     .Append("cacheStatusV2")
+                    .Append("addressProbe")
                     .Distinct(StringComparer.Ordinal)
                     .ToArray(),
                 DaemonInstanceId = _protocol.DaemonInstanceId,
@@ -861,7 +883,8 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             operatingSystems = osParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         }
 
-        var status = await _api!.GetSelectedAppsStatusAsync(operatingSystems, cancellationToken);
+        var status = await _api!.GetSelectedAppsStatusAsync(PrefillRun.ParseCachedApps(request), operatingSystems,
+            cancellationToken);
 
         return new CommandResponse
         {
@@ -893,6 +916,11 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 try
                 {
                     if (_authLost) throw new XboxLoginException("Xbox re-login required.");
+                    // The manager records the address the cache logs for this request as the run's prefill address,
+                    // which works in every network setup without the manager knowing which. A failed send is logged
+                    // inside; a cache that cannot be found fails the run here, as the first download's lookup would.
+                    await LancacheIpResolver.SendRunProbeAsync(new ApiConsoleAdapter(_authProvider, run),
+                        AppConfig.XboxTriggerDomain, run.OperationId, token);
                     if (_execute != null) await _execute(run, token);
                     else await api.PrefillAsync(run, token);
                 }

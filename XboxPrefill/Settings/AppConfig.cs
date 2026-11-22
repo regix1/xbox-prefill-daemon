@@ -33,6 +33,11 @@ namespace XboxPrefill.Settings
         //TODO comment
         public static int MaxConcurrentRequests => 30;
 
+        /// <summary>
+        /// Xbox content host that a LANCache answers for. A run sends its start request to the cache under this host.
+        /// </summary>
+        public static string XboxTriggerDomain => "assets1.xboxlive.com";
+
         //TODO comment
         private static bool _verboseLogs;
         public static bool VerboseLogs

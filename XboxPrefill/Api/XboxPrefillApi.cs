@@ -271,7 +271,8 @@ public sealed class XboxPrefillApi : IDisposable
     /// Gets status of selected apps including names and download sizes.
     /// Downloads manifests to calculate actual sizes (may take a moment for many apps).
     /// </summary>
-    public async Task<SelectedAppsStatus> GetSelectedAppsStatusAsync(List<string>? operatingSystems = null, CancellationToken cancellationToken = default)
+    public async Task<SelectedAppsStatus> GetSelectedAppsStatusAsync(IReadOnlyList<CachedAppInput>? cachedApps,
+        List<string>? operatingSystems = null, CancellationToken cancellationToken = default)
     {
         ThrowIfNotInitialized();
         ThrowIfDisposed();
@@ -321,10 +322,13 @@ public sealed class XboxPrefillApi : IDisposable
                     _progress.OnLog(LogLevel.Warning, $"Failed to get size for {game.Title}: {ex.Message}");
                 }
 
-                var isUpToDate = _xboxManager.IsAppUpToDate(game);
+                // A manager request carries the list the run decides from, empty included; only a request from an
+                // older manager has no list, and then the container's own markers decide, as before.
+                var isUpToDate = CachedAppInput.IsUpToDateForStatus(cachedApps, appId, game.BuildVersion,
+                    _xboxManager.IsAppUpToDate(game) == true);
                 long downloadSize = 0;
 
-                if (manifest != null && isUpToDate != true)
+                if (manifest != null && !isUpToDate)
                 {
                     downloadSize = manifest.QueuedRequests.Sum(e => (long)e.DownloadSizeBytes);
                 }
@@ -335,7 +339,7 @@ public sealed class XboxPrefillApi : IDisposable
                     AppId = appId,
                     Name = game.Title,
                     DownloadSize = downloadSize,
-                    IsUpToDate = isUpToDate == true
+                    IsUpToDate = isUpToDate
                 });
             }
 

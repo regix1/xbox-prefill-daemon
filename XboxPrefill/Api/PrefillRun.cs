@@ -16,9 +16,12 @@ public sealed class PrefillRun : IPrefillProgress
     public ItemClaims Claims { get; }
     public string OperationId { get; }
 
+    // A blank version is unknown, never proof that the app is current.
     public bool IsCached(string appId, string revision)
-        => Options.CachedApps.Any(app => string.Equals(app.AppId, appId, StringComparison.OrdinalIgnoreCase)
-            && StringComparer.Ordinal.Equals(app.Revision, revision));
+        => CachedAppInput.IsCached(Options.CachedApps, appId, revision);
+
+    // The process ceiling, so the download pool keeps workers for a limit raised during the run.
+    internal int MaxConcurrentRequests => _budget.MaxConcurrentRequests;
 
     public PrefillRun(string operationId, PrefillProtocol protocol, RunOptions options,
         RequestBudget budget, ItemClaims claims, IPrefillProgress log,
@@ -137,10 +140,7 @@ public sealed class PrefillRun : IPrefillProgress
                 ?? throw new ArgumentException("appIds must be an array.", nameof(request));
             ids = parsed.Select(id => id.Trim().ToUpperInvariant()).ToArray();
         }
-        var cachedApps = parameters.TryGetValue("cachedApps", out var cachedJson)
-            ? JsonSerializer.Deserialize(cachedJson, DaemonSerializationContext.Default.ListCachedAppInput)
-                ?? throw new ArgumentException("cachedApps must be an array.", nameof(request))
-            : [];
+        var cachedApps = ParseCachedApps(request) ?? [];
         var maximum = protocol.MaxConcurrentRequests;
         if (parameters.TryGetValue("maxConcurrency", out var concurrency) && !int.TryParse(concurrency, out maximum))
         {
@@ -165,4 +165,12 @@ public sealed class PrefillRun : IPrefillProgress
             Force = bool.TryParse(parameters.GetValueOrDefault("force"), out var force) && force
         });
     }
+
+    // Null only when the request has no cachedApps key: an older manager, whose status falls back to the
+    // container's own markers.
+    internal static IReadOnlyList<CachedAppInput>? ParseCachedApps(CommandRequest request)
+        => request.Parameters?.TryGetValue("cachedApps", out var cachedJson) == true
+            ? JsonSerializer.Deserialize(cachedJson, DaemonSerializationContext.Default.ListCachedAppInput)
+                ?? throw new ArgumentException("cachedApps must be an array.", nameof(request))
+            : null;
 }

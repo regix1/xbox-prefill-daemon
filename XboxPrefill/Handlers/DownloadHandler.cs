@@ -170,6 +170,9 @@ namespace XboxPrefill.Handlers
         {
             double requestTotalSize = requestsToDownload.Sum(e => (long)e.DownloadSizeBytes);
             var parallelism = _run?.Options.MaxConcurrency ?? _maxRequests;
+            // A run's budget limits requests in flight to the run's current limit, which a change-concurrency
+            // command can raise mid-run, so the pool keeps workers up to the process ceiling.
+            var workers = _run?.MaxConcurrentRequests ?? _maxRequests;
 
             // How many requests may fail with nothing at all received before the rest of the queue is abandoned.
             // Two full waves of this attempt's concurrent requests, because one wave is exactly the case that must
@@ -216,7 +219,7 @@ namespace XboxPrefill.Handlers
                 debugProgressByFile = new ConcurrentDictionary<string, FileDebugProgress>(StringComparer.OrdinalIgnoreCase);
             }
 
-            await Parallel.ForEachAsync(requestsToDownload, new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken }, async (chunk, ct) =>
+            await Parallel.ForEachAsync(requestsToDownload, new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = cancellationToken }, async (chunk, ct) =>
             {
                 // The cache has already given back nothing for two full waves, so the rest of the queue is
                 // skipped and the throw below reports it. Returning here also leaves the progress bar alone,
@@ -230,6 +233,12 @@ namespace XboxPrefill.Handlers
 
                 using var permit = _run != null ? await _run.AcquireAsync(ct)
                     : _budget != null ? await _budget.AcquireAsync(_operationId, _maxRequests, ct) : null;
+
+                // The pool is wider than the run's limit, so a worker can wait out both waves for its permit.
+                if (Volatile.Read(ref sourceIsDown) != 0)
+                {
+                    return;
+                }
 
                 // Bound ONLY the wait for response headers (the time for lancache to start responding).
                 using var headersTimeoutCts = new CancellationTokenSource(ResponseHeadersTimeout);

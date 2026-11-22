@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Runtime.CompilerServices;
 using LancachePrefill.Common;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
@@ -9,6 +10,59 @@ namespace XboxPrefill.Test;
 
 public sealed class ConcurrentPrefillTests
 {
+    // Every run sends a start request to the LANCache first. The resolver keeps its first answer for the whole
+    // process, so the address must be in place before any test starts a run, and an IP literal skips DNS. Nothing
+    // listens on port 80 in the test container, so the request fails at once, logs a warning and the run goes on.
+    [ModuleInitializer]
+    internal static void UseLoopbackCache()
+    {
+        if (Environment.GetEnvironmentVariable("LANCACHE_IP") == null)
+        {
+            Environment.SetEnvironmentVariable("LANCACHE_IP", "127.0.0.1");
+        }
+    }
+
+    [Fact]
+    public async Task ChangeConcurrencyAnswersLikeCancelAndChangesTheRunsLimit()
+    {
+        var protocol = new PrefillProtocol(3, "3");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var commands = new SocketCommandInterface(0, protocol, async (_, token) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token);
+        });
+        Assert.True((await commands.HandleCommandAsync(Start("A", protocol), CancellationToken.None)).Success);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var changed = await commands.HandleCommandAsync(ChangeConcurrency("A", protocol, "2"), CancellationToken.None);
+        Assert.True(changed.Success, changed.Error);
+        var budget = (RequestBudget)typeof(SocketCommandInterface).GetField("_budget", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(commands)!;
+        Assert.Equal(2, budget.LimitFor("A"));
+
+        var unknown = await commands.HandleCommandAsync(ChangeConcurrency("missing", protocol, "2"), CancellationToken.None);
+        Assert.False(unknown.Success);
+        Assert.Equal("operation-not-found", unknown.ErrorCode);
+
+        var restarted = ChangeConcurrency("A", protocol, "2");
+        restarted.Parameters!["daemonInstanceId"] = Guid.NewGuid().ToString("D");
+        var wrong = await commands.HandleCommandAsync(restarted, CancellationToken.None);
+        Assert.False(wrong.Success);
+        Assert.Equal("instance-changed", wrong.ErrorCode);
+
+        Assert.False((await commands.HandleCommandAsync(ChangeConcurrency("A", protocol, "0"), CancellationToken.None)).Success);
+        Assert.Equal(2, budget.LimitFor("A"));
+
+        var status = Assert.IsType<StatusData>((await commands.HandleCommandAsync(
+            new CommandRequest { Id = "status", Type = "status" }, CancellationToken.None)).Data);
+        Assert.Contains("changeConcurrency", status.Features);
+        Assert.Contains("addressProbe", status.Features);
+
+        Assert.True((await commands.HandleCommandAsync(Cancel("A", protocol), CancellationToken.None)).Success);
+        var owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface).GetField("_prefillOperation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(commands)!;
+        await WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
+    }
+
     [Fact]
     public async Task ThreeBodiesOverlapAndCancellationRetainsSiblingWork()
     {
@@ -127,6 +181,17 @@ public sealed class ConcurrentPrefillTests
         Parameters = new() { ["operationId"] = id, ["daemonInstanceId"] = protocol.DaemonInstanceId }
     };
 
+    private static CommandRequest ChangeConcurrency(string id, PrefillProtocol protocol, string limit) => new()
+    {
+        Type = "change-concurrency",
+        Parameters = new()
+        {
+            ["operationId"] = id,
+            ["daemonInstanceId"] = protocol.DaemonInstanceId,
+            ["maxConcurrency"] = limit
+        }
+    };
+
     private sealed class SilentLogin : IXboxAuthProvider
     {
         public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default) => throw new InvalidOperationException();
@@ -180,5 +245,38 @@ public sealed class ConcurrentPrefillTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}
+
+// Reads the process console, so it runs alone.
+[Collection("ProcessEnvironment")]
+public sealed class RunStartRequestTests
+{
+    [Fact]
+    public async Task RunWithNoCacheAnsweringLogsOneStartRequestWarningAndStillRuns()
+    {
+        var protocol = new PrefillProtocol(3, "3");
+        var ran = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var output = new StringWriter();
+        var original = Console.Out;
+        Console.SetOut(output);
+        try
+        {
+            await using var commands = new SocketCommandInterface(0, protocol, (_, _) =>
+            {
+                ran.TrySetResult();
+                return Task.CompletedTask;
+            });
+            Assert.True((await commands.HandleCommandAsync(
+                ConcurrentPrefillTests.Start("start-request-run", protocol), CancellationToken.None)).Success);
+            await ran.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            Console.SetOut(original);
+        }
+
+        Assert.Single(output.ToString().Split('\n'),
+            line => line.Contains("start request for run start-request-run", StringComparison.Ordinal));
     }
 }

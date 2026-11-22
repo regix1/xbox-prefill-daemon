@@ -149,4 +149,19 @@ public sealed class PrefillRunTests
 
         Assert.Equal("revision-1", Assert.Single(run.Progress.GetPage(0, 10).Items).CacheRevision);
     }
+
+    [Fact]
+    public void BlankCachedVersionNeverSkipsTheGame()
+    {
+        var protocol = new PrefillProtocol(3);
+        using var budget = new RequestBudget(3);
+        var run = new PrefillRun("run", protocol, new RunOptions
+        {
+            AppIds = ["A"],
+            CachedApps = [new CachedAppInput { AppId = "a", Revision = "" }],
+            MaxConcurrency = 1
+        }, budget, new ItemClaims(), NullProgress.Instance);
+
+        Assert.False(run.IsCached("A", ""));
+    }
 }
