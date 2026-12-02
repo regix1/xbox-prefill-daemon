@@ -198,7 +198,7 @@ public sealed class ConcurrentPrefillTests
         public void CancelPendingRequest() { }
     }
 
-    private sealed class BodyHandler : HttpMessageHandler
+    internal sealed class BodyHandler : HttpMessageHandler
     {
         private readonly ConcurrentDictionary<string, Body> _bodies = new();
         private int _active;
@@ -209,7 +209,7 @@ public sealed class ConcurrentPrefillTests
         protected override void Dispose(bool disposing) { }
     }
 
-    private sealed class Body : Stream
+    internal sealed class Body : Stream
     {
         private readonly Action _enter;
         private readonly Action _exit;

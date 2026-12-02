@@ -74,7 +74,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     public SocketCommandInterface(string socketPath, TimeProvider? clock = null)
     {
         _clock = clock ?? TimeProvider.System;
-        _protocol = PrefillProtocol.FromEnvironment(AppConfig.MaxConcurrentRequests);
+        _protocol = PrefillProtocol.FromEnvironment(128);
         _prefillOperation = new OwnedOperationCoordinator(_protocol.MaxConcurrentRuns);
         _budget = new RequestBudget(_protocol.MaxConcurrentRequests);
         _progress = new SocketProgress();
@@ -87,7 +87,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     }
 
     public SocketCommandInterface(int tcpPort, TimeProvider? clock = null)
-        : this(tcpPort, PrefillProtocol.FromEnvironment(AppConfig.MaxConcurrentRequests), null, clock)
+        : this(tcpPort, PrefillProtocol.FromEnvironment(128), null, clock)
     {
     }
 
@@ -236,7 +236,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
         if (_prefillOperation.IsRunning)
         {
-            return Task.FromResult(new CommandResponse { Id = request.Id, Error = "Active runs are still draining." });
+            return Task.FromResult(new CommandResponse { Id = request.Id, Success = false, Error = "Active runs are still draining.", ErrorCode = "prefill-active" });
         }
 
         var api = new XboxPrefillApi(
@@ -631,13 +631,14 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 Id = request.Id,
                 Success = false,
                 Error = "A login is already in progress",
+                ErrorCode = "login-in-progress",
                 CompletedAt = DateTime.UtcNow
             };
         }
 
         if (_prefillOperation.IsRunning)
         {
-            return new CommandResponse { Id = request.Id, Error = "Active runs are still draining." };
+            return new CommandResponse { Id = request.Id, Success = false, Error = "Active runs are still draining.", ErrorCode = "prefill-active" };
         }
         var api = new XboxPrefillApi(
             _authProvider,
@@ -905,6 +906,13 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
         EnsureLoggedIn();
 
+        // A bad limit answers its own code; Capture then parses the same value into the run's options.
+        if (request.Parameters?.TryGetValue("maxConcurrency", out var limit) == true)
+        {
+            try { _ = PrefillProtocol.ParseRequestLimit(limit); }
+            catch (ArgumentException ex) { return new CommandResponse { Id = request.Id, Success = false, Error = ex.Message, ErrorCode = "invalid-concurrency", CompletedAt = DateTime.UtcNow }; }
+        }
+
         var captured = PrefillRun.Capture(request, _protocol);
         var api = _api!;
         var run = new PrefillRun(request.Id, _protocol, captured, _budget, _claims, _progress,
@@ -1025,13 +1033,14 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
     private CommandResponse HandleClearCache(CommandRequest request)
     {
-        if (_prefillOperation.IsRunning) return new CommandResponse { Id = request.Id, Error = "A prefill is in progress" };
+        if (_prefillOperation.IsRunning) return new CommandResponse { Id = request.Id, Success = false, Error = "A prefill is in progress", ErrorCode = "prefill-active" };
         var result = XboxPrefillApi.ClearCache();
 
         return new CommandResponse
         {
             Id = request.Id,
             Success = result.Success,
+            ErrorCode = result.Success ? null : "clear-failed",
             Data = result,
             Message = result.Message,
             CompletedAt = DateTime.UtcNow

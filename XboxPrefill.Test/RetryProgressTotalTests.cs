@@ -32,8 +32,10 @@ public sealed class RetryProgressTotalTests
     {
         var protocol = new PrefillProtocol(AppConfig.MaxConcurrentRequests);
         using var budget = new RequestBudget(AppConfig.MaxConcurrentRequests);
+        // At 2 requests at a time the three failing slices stay below two waves of failures in a row, so the retry
+        // pass, not the give-up, handles them.
         var run = new PrefillRun("run", protocol,
-            new RunOptions { AppIds = new[] { GameId }, MaxConcurrency = 1 },
+            new RunOptions { AppIds = new[] { GameId }, MaxConcurrency = 2 },
             budget, new ItemClaims(), NullProgress.Instance);
         using var cache = new RetryCacheHandler(FailFirstTime[heldSlice]);
         using var download = new DownloadHandler(new ApiConsoleAdapter(new SilentLogin(), run), run, cache, "10.0.0.1");

@@ -72,14 +72,14 @@ namespace XboxPrefill.Test
                 $"Expected every file to be attempted, but only {messageHandler.RequestCount} of {QueueLength} requests were made.");
         }
 
-        private static PackageManifest BuildManifest() => new PackageManifest
+        internal static PackageManifest BuildManifest() => new PackageManifest
         {
             CdnHost = CdnHost,
             CdnRootUrl = $"http://{CdnHost}",
             Version = "1.0.0.0"
         };
 
-        private static List<QueuedRequest> BuildQueue(int count)
+        internal static List<QueuedRequest> BuildQueue(int count)
         {
             var queue = new List<QueuedRequest>(count);
             for (var i = 0; i < count; i++)
@@ -97,26 +97,46 @@ namespace XboxPrefill.Test
         }
 
         /// <summary>
-        /// Stands in for the lancache. Fails the first <c>requestsToFail</c> requests and serves the rest, so one
-        /// instance covers both a cache that is entirely down and one that recovers after a bad first wave.
+        /// Stands in for the lancache. Serves the first <c>servedBeforeFailing</c> requests, fails the next
+        /// <c>requestsToFail</c> and serves the rest, so one instance covers a cache that is entirely down, one that
+        /// recovers after a bad first wave, and one that stops answering partway through a game.
         /// Failures are immediate rather than slow so the tests do not sit through the real header timeout.
+        /// <c>afterFirstRequest</c> runs once, on the first request, so a test can change the run mid-download.
+        /// Every request for <c>neverServedHost</c> fails and is left out of the count, so a game whose files sit on
+        /// two hosts can have only the other host served.
         /// </summary>
         internal sealed class StubCacheHandler : HttpMessageHandler
         {
             private readonly int _requestsToFail;
+            private readonly int _servedBeforeFailing;
+            private readonly Action? _afterFirstRequest;
+            private readonly string? _neverServedHost;
             private int _requestCount;
 
-            public StubCacheHandler(int requestsToFail)
+            public StubCacheHandler(int requestsToFail, int servedBeforeFailing = 0, Action? afterFirstRequest = null,
+                string? neverServedHost = null)
             {
                 _requestsToFail = requestsToFail;
+                _servedBeforeFailing = servedBeforeFailing;
+                _afterFirstRequest = afterFirstRequest;
+                _neverServedHost = neverServedHost;
             }
 
             public int RequestCount => Volatile.Read(ref _requestCount);
 
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
+                if (_neverServedHost != null && string.Equals(request.Headers.Host, _neverServedHost, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new HttpRequestException("Connection refused");
+                }
+
                 var attempt = Interlocked.Increment(ref _requestCount);
-                if (attempt <= _requestsToFail)
+                if (attempt == 1)
+                {
+                    _afterFirstRequest?.Invoke();
+                }
+                if (attempt > _servedBeforeFailing && attempt - _servedBeforeFailing <= _requestsToFail)
                 {
                     throw new HttpRequestException("Connection refused");
                 }

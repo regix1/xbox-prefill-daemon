@@ -20,9 +20,10 @@ namespace XboxPrefill.Handlers
         /// so a slow-but-progressing large file is never cut off. When lancache has no upstream for the
         /// request's Host (e.g. the cache-domain group covering that host is not enabled), nginx never
         /// sends response headers and the request would otherwise hang forever transferring 0 bytes;
-        /// this timeout makes that case fail fast instead.
+        /// this timeout makes that case fail fast instead. Settable so a test can reach the stalled-host path
+        /// without waiting out the full window.
         /// </summary>
-        private static readonly TimeSpan ResponseHeadersTimeout = TimeSpan.FromSeconds(100);
+        internal static TimeSpan ResponseHeadersTimeout { get; set; } = TimeSpan.FromSeconds(100);
 
         /// <summary>
         /// Maximum time the body read may go WITHOUT receiving any new bytes before the slice is treated as a
@@ -44,11 +45,32 @@ namespace XboxPrefill.Handlers
         public long BytesTransferred => Interlocked.Read(ref _bytesTransferred);
 
         /// <summary>
-        /// Set when a content request times out waiting for lancache to start responding. This is the
-        /// signature of a lancache that cannot serve the request's upstream Host (missing cache-domain
+        /// The upstream hosts whose content requests timed out waiting for lancache to start responding. This is
+        /// the signature of a lancache that cannot serve the request's upstream Host (missing cache-domain
         /// group), so we surface a specific, actionable error instead of a silent stall + retry loop.
         /// </summary>
-        private volatile string? _stalledUpstreamHost;
+        private readonly ConcurrentDictionary<string, byte> _stalledHosts = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The upstream hosts lancache answered with a success status for at least one slice of this download. Its
+        /// headers prove the host's cache-domain group is enabled, even when the body then stalls. One game's files can
+        /// sit on several hosts, each behind its own cache-domain group, so only a host that never served gets the
+        /// cache-domain advice.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, byte> _servedHosts = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The upstream hosts of the requests the current pass sent that failed. With each host the pass also keeps the
+        /// newest answer it got (a completed slice read or a 4xx status), dated by when its headers came, and the newest
+        /// request the cache did not answer (no headers, a 5xx status, or a body that stalled or broke), dated by when it
+        /// was sent. Both dates come from <see cref="_requestClock"/>, so the newer of the two says whether the host is
+        /// still answering, whatever order the requests finished in. All three are cleared when a pass starts, so after
+        /// the last pass they describe that pass alone. A request the pass left unsent is in none of them.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, byte> _failedHosts = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, long> _answeredHosts = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, long> _unansweredHosts = new(StringComparer.OrdinalIgnoreCase);
+        private long _requestClock;
 
         /// <summary>
         /// The URL/IP Address where the Lancache has been detected.
@@ -97,7 +119,8 @@ namespace XboxPrefill.Handlers
         public async Task<bool> DownloadQueuedChunksAsync(List<QueuedRequest> queuedRequests, PackageManifest manifestUrl, string? appId = null, string? appName = null, CancellationToken cancellationToken = default)
         {
             Interlocked.Exchange(ref _bytesTransferred, 0);
-            _stalledUpstreamHost = null;
+            _stalledHosts.Clear();
+            _servedHosts.Clear();
             if (AppConfig.SkipDownloads)
             {
                 return true;
@@ -117,7 +140,7 @@ namespace XboxPrefill.Handlers
             {
                 //TODO should probably implement cycling through available CDNs when one fails
                 // Run the initial download
-                failedRequests = await AttemptDownloadAsync(ctx, "Downloading..", queuedRequests, gameTotalBytes, new Uri(manifestUrl.ManifestDownloadUrl), appId: appId, appName: appName, cancellationToken: cancellationToken);
+                failedRequests = await AttemptDownloadAsync(ctx, "Downloading..", queuedRequests, gameTotalBytes, new Uri(manifestUrl.ManifestDownloadUrl), retryCount < MaxDownloadRetries, appId: appId, appName: appName, cancellationToken: cancellationToken);
 
                 // Handle any failed requests
                 while (failedRequests.Any() && retryCount < MaxDownloadRetries)
@@ -126,7 +149,10 @@ namespace XboxPrefill.Handlers
                     retryCount++;
                     await Task.Delay(2000 * retryCount, cancellationToken);
                     var upstreamCdn = new Uri(manifestUrl.ManifestDownloadUrl);
-                    failedRequests = await AttemptDownloadAsync(ctx, $"Retrying  {retryCount}..", failedRequests.ToList(), gameTotalBytes, upstreamCdn, forceRecache: true, appId: appId, appName: appName, cancellationToken: cancellationToken);
+                    // Requests for a host that has served go first, so a cache that stopped answering fails one of them
+                    // before the pass can give up on the others.
+                    var retryList = failedRequests.OrderByDescending(chunk => _servedHosts.ContainsKey(UpstreamHostOf(chunk, upstreamCdn))).ToList();
+                    failedRequests = await AttemptDownloadAsync(ctx, $"Retrying  {retryCount}..", retryList, gameTotalBytes, upstreamCdn, retryCount < MaxDownloadRetries, appId: appId, appName: appName, cancellationToken: cancellationToken);
                 }
             });
 
@@ -139,16 +165,19 @@ namespace XboxPrefill.Handlers
             // If requests stalled waiting for lancache to even start responding, the cause is almost
             // always a lancache that has no upstream configured for the content host - i.e. the relevant
             // cache-domain group is not enabled. The typed exception becomes the game's failure reason,
-            // which the manager shows as the cache-domain advice instead of a bare "download failed".
-            var stalledHost = _stalledUpstreamHost;
-            if (!string.IsNullOrEmpty(stalledHost))
+            // which the manager shows as the cache-domain advice instead of a bare "download failed". A host that
+            // served a slice earlier has its group enabled, so its later stalls are a plain failed download, and so is
+            // every stall when such a host got no answer in the last pass after sending a request the cache left
+            // unanswered, which shows the cache itself stopped answering.
+            var stalledHost = ServedHostStoppedAnswering()
+                ? null
+                : _stalledHosts.Keys.FirstOrDefault(host => !_servedHosts.ContainsKey(host));
+            if (stalledHost != null)
             {
                 var message =
                     $"Download stalled: lancache returned no data for Host '{stalledHost}' " +
                     $"(no response within {ResponseHeadersTimeout.TotalSeconds:0} seconds). " +
-                    "This usually means the cache-domain group for that host is not enabled in lancache. " +
-                    "Xbox game content requires the 'windowsupdates' (and 'xboxlive') cache-domain groups - " +
-                    "enable them in your lancache (uklans/cache-domains) and reload.";
+                    CacheDomainAdvice(stalledHost);
                 _ansiConsole.LogMarkupError(message);
                 _ansiConsole.WriteLine();
                 _progress.OnError(message);
@@ -163,25 +192,14 @@ namespace XboxPrefill.Handlers
         /// <summary>
         /// Attempts to download the specified requests.  Returns a list of any requests that have failed for any reason.
         /// </summary>
-        /// <param name="forceRecache">When specified, will cause the cache to delete the existing cached data for a request, and redownload it again.</param>
         /// <returns>A list of failed requests</returns>
         private async Task<ConcurrentBag<QueuedRequest>> AttemptDownloadAsync(ProgressContext ctx, string taskTitle, List<QueuedRequest> requestsToDownload, long gameTotalBytes,
-                                                                                Uri upstreamCdn, bool forceRecache = false, string? appId = null, string? appName = null, CancellationToken cancellationToken = default)
+                                                                                Uri upstreamCdn, bool canRetry, string? appId = null, string? appName = null, CancellationToken cancellationToken = default)
         {
             double requestTotalSize = requestsToDownload.Sum(e => (long)e.DownloadSizeBytes);
-            var parallelism = _run?.Options.MaxConcurrency ?? _maxRequests;
             // A run's budget limits requests in flight to the run's current limit, which a change-concurrency
             // command can raise mid-run, so the pool keeps workers up to the process ceiling.
             var workers = _run?.MaxConcurrentRequests ?? _maxRequests;
-
-            // How many requests may fail with nothing at all received before the rest of the queue is abandoned.
-            // Two full waves of this attempt's concurrent requests, because one wave is exactly the case that must
-            // NOT abandon: a queue whose first wave fails and whose next request succeeds is a working download. Any
-            // single success switches the check off for the remainder of the attempt, so this can only fire against a
-            // cache that is giving back nothing whatsoever. Without it the walk costs
-            // ceil(queueLength / parallelism) x ResponseHeadersTimeout, which for a large game runs to hours
-            // because the slice queue, not the timeout, is the multiplier.
-            var failuresBeforeSourceIsDown = parallelism * 2;
             var progressTask = ctx.AddTask(taskTitle, new ProgressTaskSettings { MaxValue = requestTotalSize });
 
             var failedRequests = new ConcurrentBag<QueuedRequest>();
@@ -189,7 +207,16 @@ namespace XboxPrefill.Handlers
             // bytesDownloaded below is incremented for EVERY request including the failed ones, and from the
             // manifest's slice size rather than the bytes actually read, because it drives the progress bar.
             var succeededCount = 0;
+            // The rest of the queue is abandoned once two waves of the run's limit fail in a row, before or after a
+            // success: that is a cache that stopped answering, while one failed wave that recovers is not. Any success
+            // starts the count again. Without it the walk costs ceil(queueLength / limit) x ResponseHeadersTimeout,
+            // which for a large game runs to hours because the slice queue, not the timeout, is the multiplier.
+            var consecutiveFailures = 0;
+            // The threshold that fired, so the give-up message can name it; 0 while the cache is still answering.
             var sourceIsDown = 0;
+            _failedHosts.Clear();
+            _answeredHosts.Clear();
+            _unansweredHosts.Clear();
             long bytesDownloaded = 0;
             var startTime = DateTime.UtcNow;
             long lastProgressReportTicks = 0;
@@ -221,15 +248,16 @@ namespace XboxPrefill.Handlers
 
             await Parallel.ForEachAsync(requestsToDownload, new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = cancellationToken }, async (chunk, ct) =>
             {
-                // The cache has already given back nothing for two full waves, so the rest of the queue is
-                // skipped and the throw below reports it. Returning here also leaves the progress bar alone,
-                // which would otherwise advance for work that was never attempted.
+                // Two waves have failed in a row, so the rest of the queue is skipped: the throw below reports it when
+                // nothing arrived, and the retry pass takes these requests otherwise. Returning here also leaves the
+                // progress bar alone, which would otherwise advance for work that was never attempted.
                 if (Volatile.Read(ref sourceIsDown) != 0)
                 {
+                    failedRequests.Add(chunk);
                     return;
                 }
 
-                var upstreamHost = string.IsNullOrEmpty(chunk.UpstreamHost) ? upstreamCdn.Host : chunk.UpstreamHost;
+                var upstreamHost = UpstreamHostOf(chunk, upstreamCdn);
 
                 using var permit = _run != null ? await _run.AcquireAsync(ct)
                     : _budget != null ? await _budget.AcquireAsync(_operationId, _maxRequests, ct) : null;
@@ -237,8 +265,14 @@ namespace XboxPrefill.Handlers
                 // The pool is wider than the run's limit, so a worker can wait out both waves for its permit.
                 if (Volatile.Read(ref sourceIsDown) != 0)
                 {
+                    failedRequests.Add(chunk);
                     return;
                 }
+
+                // Two waves of the run's current limit, read while this request's permit keeps the run's queue in the
+                // budget, so a limit changed mid-run moves the threshold with it.
+                var failuresBeforeSourceIsDown = (_run?.LimitFor() ?? _maxRequests) * 2;
+                var succeeded = false;
 
                 // Bound ONLY the wait for response headers (the time for lancache to start responding).
                 using var headersTimeoutCts = new CancellationTokenSource(ResponseHeadersTimeout);
@@ -252,6 +286,8 @@ namespace XboxPrefill.Handlers
                 using var bodyIdleCts = new CancellationTokenSource();
                 using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct, bodyIdleCts.Token);
                 bool headersReceived = false;
+                var sentAt = Interlocked.Increment(ref _requestClock);
+                long answeredAt = 0;
 
                 try
                 {
@@ -264,10 +300,11 @@ namespace XboxPrefill.Handlers
                         fileProgress = debugProgressByFile!.GetOrAdd(requestPath, static _ => new FileDebugProgress());
                     }
 
-                    using var requestMessage = BuildContentRequest(_lancacheAddress, chunk, upstreamHost, forceRecache);
+                    using var requestMessage = BuildContentRequest(_lancacheAddress, chunk, upstreamHost);
 
                     using var response = await _client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, headersCts.Token);
                     headersReceived = true; // past the headers wait; from here only the idle body timeout applies
+                    var headersAt = Interlocked.Increment(ref _requestClock);
 
                     // [MAP] request/response: log once per distinct file (the first slice to arrive), capturing the
                     // requested GUID + the CDN status BEFORE EnsureSuccessStatusCode so a 200/403/404 is still recorded.
@@ -279,7 +316,14 @@ namespace XboxPrefill.Handlers
                             response.Content.Headers.ContentRange?.ToString());
                     }
 
+                    // A 4xx status proves the cache and upstream answered this host without marking it served.
+                    if ((int)response.StatusCode is >= 400 and < 500)
+                    {
+                        answeredAt = headersAt;
+                    }
+
                     response.EnsureSuccessStatusCode();
+                    _servedHosts.TryAdd(upstreamHost, 0);
                     using Stream responseStream = await response.Content.ReadAsStreamAsync(ct);
 
                     // Don't save the data anywhere, so we don't have to waste time writing it to disk.
@@ -306,6 +350,9 @@ namespace XboxPrefill.Handlers
                     }
 
                     Interlocked.Increment(ref succeededCount);
+                    answeredAt = headersAt;
+                    Volatile.Write(ref consecutiveFailures, 0);
+                    succeeded = true;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -316,7 +363,7 @@ namespace XboxPrefill.Handlers
                 {
                     // lancache never started responding for this Host - the cache-domain group covering it
                     // is almost certainly not enabled. Record the host so the final failure can name it.
-                    _stalledUpstreamHost = upstreamHost;
+                    _stalledHosts.TryAdd(upstreamHost, 0);
                     failedRequests.Add(chunk);
                     FileLogger.LogExceptionNoStackTrace($"Request {chunk.DownloadUrl}",
                         new TimeoutException($"lancache returned no response for Host '{upstreamHost}' within {ResponseHeadersTimeout.TotalSeconds:0}s"));
@@ -336,11 +383,24 @@ namespace XboxPrefill.Handlers
                     FileLogger.LogExceptionNoStackTrace($"Request {chunk.DownloadUrl}", e);
                 }
 
-                // The success count is read first so a working download pays only one read per request; the bag's
-                // Count walks its per-thread queues, and after the first success it is never reached again.
-                if (Volatile.Read(ref succeededCount) == 0 && failedRequests.Count >= failuresBeforeSourceIsDown)
+                // An answer is dated by its headers and a request the cache did not answer by its send, so a request that
+                // finishes late cannot outweigh what the host did after it was sent.
+                if (answeredAt != 0)
                 {
-                    Volatile.Write(ref sourceIsDown, 1);
+                    _answeredHosts.AddOrUpdate(upstreamHost, answeredAt, (_, held) => Math.Max(held, answeredAt));
+                }
+
+                if (!succeeded)
+                {
+                    _failedHosts.TryAdd(upstreamHost, 0);
+                    if (answeredAt == 0)
+                    {
+                        _unansweredHosts.AddOrUpdate(upstreamHost, sentAt, (_, held) => Math.Max(held, sentAt));
+                    }
+                    if (Interlocked.Increment(ref consecutiveFailures) >= failuresBeforeSourceIsDown)
+                    {
+                        Interlocked.CompareExchange(ref sourceIsDown, failuresBeforeSourceIsDown, 0);
+                    }
                 }
 
                 progressTask.Increment(chunk.DownloadSizeBytes);
@@ -372,15 +432,45 @@ namespace XboxPrefill.Handlers
 
             // Thrown here rather than inside the loop body: the body's own catch (Exception) would swallow it, and
             // concurrent throws would arrive wrapped in an AggregateException with this message buried out of sight.
-            if (Volatile.Read(ref sourceIsDown) != 0)
+            // A pass in which nothing arrived throws, and so does the last pass when no retry remains. After a success
+            // in a pass that still has a retry, the cache did serve, so the failed and abandoned requests go back to
+            // the caller's retry pass instead of failing the game. The cache-domain advice is given only for a host
+            // that has not served any slice of this download, and only when no host that served has stopped answering
+            // in this pass. When every host that failed has served and got an answer in this pass after each request the
+            // cache left unanswered, the cache is up and answering, so the requests go back to the caller, which retries
+            // them or fails the game.
+            if (Volatile.Read(ref sourceIsDown) != 0 && (Volatile.Read(ref succeededCount) == 0 || !canRetry))
             {
-                throw new CacheDomainMissingException(
-                    $"Gave up downloading from LANCache at {_lancacheAddress}. The first {failuresBeforeSourceIsDown} requests " +
-                    $"for '{upstreamCdn.Host}' all failed and not one byte arrived, so the rest of the queue " +
-                    $"({requestsToDownload.Count} files in total) was abandoned rather than waiting on every one of them. " +
-                    $"The usual cause is that the cache-domain group covering '{upstreamCdn.Host}' is not enabled: Xbox game " +
-                    "content needs the 'windowsupdates' and 'xboxlive' groups, so enable them in your LANCache " +
-                    "(uklans/cache-domains) and reload. Otherwise check that the LANCache is running and can reach the internet.");
+                if (_servedHosts.IsEmpty)
+                {
+                    var failedHost = _failedHosts.Keys.First();
+                    throw new CacheDomainMissingException(
+                        $"Gave up downloading from LANCache at {_lancacheAddress}. The first {Volatile.Read(ref sourceIsDown)} requests " +
+                        $"for '{failedHost}' all failed and not one byte arrived, so the rest of the queue " +
+                        $"({requestsToDownload.Count} files in total) was abandoned rather than waiting on every one of them. " +
+                        CacheDomainAdvice(failedHost));
+                }
+
+                var unservedHost = ServedHostStoppedAnswering()
+                    ? null
+                    : _failedHosts.Keys.FirstOrDefault(host => !_servedHosts.ContainsKey(host));
+                if (unservedHost != null)
+                {
+                    throw new CacheDomainMissingException(
+                        $"Gave up downloading from LANCache at {_lancacheAddress}. It served other files of this game, but " +
+                        $"every request for '{unservedHost}' failed and none of them has succeeded, so the rest of the queue " +
+                        $"({requestsToDownload.Count} files in total) was abandoned rather than waiting on every one of them. " +
+                        CacheDomainAdvice(unservedHost));
+                }
+
+                if (ServedHostStoppedAnswering())
+                {
+                    throw new TimeoutException(
+                        $"Gave up downloading from LANCache at {_lancacheAddress}. It served part of this game and then the last " +
+                        $"{Volatile.Read(ref sourceIsDown)} requests all failed, so the rest of the queue ({requestsToDownload.Count} files " +
+                        "in total) was abandoned rather than waiting on every one of them. Check that the LANCache is running and can " +
+                        "reach the internet.");
+                }
             }
 
             // Making sure the progress bar is always set to its max value, in-case some unexpected error leaves the progress bar showing as unfinished
@@ -402,6 +492,23 @@ namespace XboxPrefill.Handlers
             return failedRequests;
         }
 
+        private static string UpstreamHostOf(QueuedRequest chunk, Uri upstreamCdn)
+            => string.IsNullOrEmpty(chunk.UpstreamHost) ? upstreamCdn.Host : chunk.UpstreamHost;
+
+        /// <summary>
+        /// True when a host that served this download sent a request in the last pass that the cache did not answer,
+        /// and got no answer after that request was sent. Its group is enabled, so the cache itself stopped answering,
+        /// and no host gets the cache-domain advice. A request the pass left unsent proves nothing, and neither does a
+        /// 4xx file of a host that still answers.
+        /// </summary>
+        private bool ServedHostStoppedAnswering()
+            => _unansweredHosts.Any(host => _servedHosts.ContainsKey(host.Key) && host.Value > _answeredHosts.GetValueOrDefault(host.Key));
+
+        private static string CacheDomainAdvice(string host)
+            => $"The usual cause is that the cache-domain group covering '{host}' is not enabled: Xbox game " +
+               "content needs the 'windowsupdates' and 'xboxlive' groups, so enable them in your LANCache " +
+               "(uklans/cache-domains) and reload. Otherwise check that the LANCache is running and can reach the internet.";
+
         /// <summary>
         /// Builds the lancache content request for a single 1 MB-aligned slice: <c>GET http://{lancache}{path}</c>
         /// with the upstream <c>Host</c> header and an exact-boundary <c>Range</c> header
@@ -411,7 +518,7 @@ namespace XboxPrefill.Handlers
         /// return 200 / a whole-file 206 and the slice subrequest aborts at 0 bytes.
         /// </summary>
         /// <remarks>
-        /// <paramref name="forceRecache"/> is intentionally not used to append a query parameter.
+        /// No query parameter is ever appended, not even a cache-bust marker for a Force run.
         /// lancache's slice cache key is <c>md5($cacheidentifier$uri$slice_range)</c> where nginx
         /// <c>$uri</c> is the request path WITHOUT the query string, so any query-based cache-bust
         /// is a complete no-op against the slice key. Xbox content <c>DownloadUrl</c> values are
@@ -419,7 +526,7 @@ namespace XboxPrefill.Handlers
         /// the signature and causes 403s on every retry. Retries simply re-request the identical
         /// URL; lancache will re-fetch from upstream for any stale or missing slice automatically.
         /// </remarks>
-        internal static HttpRequestMessage BuildContentRequest(string lancacheAddress, QueuedRequest chunk, string upstreamHost, bool forceRecache)
+        internal static HttpRequestMessage BuildContentRequest(string lancacheAddress, QueuedRequest chunk, string upstreamHost)
         {
             var url = Path.Join($"http://{lancacheAddress}", chunk.DownloadUrl);
 

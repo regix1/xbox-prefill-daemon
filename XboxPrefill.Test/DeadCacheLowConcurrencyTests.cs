@@ -59,7 +59,7 @@ public sealed class DeadCacheLowConcurrencyTests
         return queue;
     }
 
-    private sealed class SilentLogin : IXboxAuthProvider
+    internal sealed class SilentLogin : IXboxAuthProvider
     {
         public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
             => throw new InvalidOperationException("No sign-in was expected.");

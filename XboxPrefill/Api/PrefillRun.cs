@@ -23,6 +23,9 @@ public sealed class PrefillRun : IPrefillProgress
     // The process ceiling, so the download pool keeps workers for a limit raised during the run.
     internal int MaxConcurrentRequests => _budget.MaxConcurrentRequests;
 
+    // The run's current limit, which a change-concurrency command moves while the run goes on.
+    internal int LimitFor() => _budget.LimitFor(OperationId);
+
     public PrefillRun(string operationId, PrefillProtocol protocol, RunOptions options,
         RequestBudget budget, ItemClaims claims, IPrefillProgress log,
         Func<RunSnapshot, CancellationToken, Task>? publish = null)
@@ -142,9 +145,9 @@ public sealed class PrefillRun : IPrefillProgress
         }
         var cachedApps = ParseCachedApps(request) ?? [];
         var maximum = protocol.MaxConcurrentRequests;
-        if (parameters.TryGetValue("maxConcurrency", out var concurrency) && !int.TryParse(concurrency, out maximum))
+        if (parameters.TryGetValue("maxConcurrency", out var concurrency))
         {
-            throw new ArgumentException("Invalid maxConcurrency.", nameof(request));
+            maximum = PrefillProtocol.ParseRequestLimit(concurrency);
         }
         int? topCount = null;
         if (parameters.TryGetValue("topCount", out var count))

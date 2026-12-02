@@ -20,7 +20,7 @@ namespace XboxPrefill.Test
 
         /// <summary>
         /// A realistic Xbox signed URL: PathAndQuery already contains P1/P2/P3/P4 CDN signature params.
-        /// Used to verify that forceRecache retries do not corrupt the signature by appending a second '?'.
+        /// Used to verify that a Force run's request does not corrupt the signature by appending a second '?'.
         /// </summary>
         private const string SampleSignedUrl = "/filestreamingservice/files/abc-def?P1=1719273600&P2=900&P3=2&P4=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEFGHIJKLMNOPQRSTU";
 
@@ -97,7 +97,7 @@ namespace XboxPrefill.Test
 
             foreach (var chunk in chunks)
             {
-                using var request = DownloadHandler.BuildContentRequest(LancacheAddress, chunk, chunk.UpstreamHost, forceRecache: false);
+                using var request = DownloadHandler.BuildContentRequest(LancacheAddress, chunk, chunk.UpstreamHost);
 
                 Assert.NotNull(request.Headers.Range); // NO request may go out without a Range
                 Assert.Equal($"bytes={chunk.LowerByteRange}-{chunk.UpperByteRange}", request.Headers.Range!.ToString());
@@ -108,7 +108,7 @@ namespace XboxPrefill.Test
         }
 
         /// <summary>
-        /// forceRecache must NOT append ?nocache=1 (or any query parameter): lancache's slice cache key
+        /// A Force run must NOT append ?nocache=1 (or any query parameter): lancache's slice cache key
         /// is md5($cacheidentifier$uri$slice_range) where $uri is the path without the query string, so
         /// a query-based cache-bust is a no-op and only adds noise. Range header must still be set.
         /// </summary>
@@ -117,7 +117,7 @@ namespace XboxPrefill.Test
         {
             var chunk = ManifestHandler.BuildChunkRequests(SampleUrl, SampleHost, 1048576UL).Single();
 
-            using var request = DownloadHandler.BuildContentRequest(LancacheAddress, chunk, chunk.UpstreamHost, forceRecache: true);
+            using var request = DownloadHandler.BuildContentRequest(LancacheAddress, chunk, chunk.UpstreamHost);
 
             Assert.DoesNotContain("nocache=1", request.RequestUri!.ToString());
             Assert.NotNull(request.Headers.Range);
@@ -126,7 +126,7 @@ namespace XboxPrefill.Test
 
         /// <summary>
         /// When DownloadUrl is a signed Xbox CDN URL (already contains ?P1=..&amp;P4=signature), a
-        /// forceRecache retry must NOT append a second '?' — doing so glues "nocache=1" onto the P4
+        /// Force run's retry must NOT append a second '?' — doing so glues "nocache=1" onto the P4
         /// signature value and produces a double-'?' URL that yields CDN 403s on every retry.
         /// The resulting URI must have exactly one '?', and the original signature must be intact.
         /// </summary>
@@ -135,7 +135,7 @@ namespace XboxPrefill.Test
         {
             var chunk = ManifestHandler.BuildChunkRequests(SampleSignedUrl, SampleHost, 1048576UL).Single();
 
-            using var request = DownloadHandler.BuildContentRequest(LancacheAddress, chunk, chunk.UpstreamHost, forceRecache: true);
+            using var request = DownloadHandler.BuildContentRequest(LancacheAddress, chunk, chunk.UpstreamHost);
 
             var uri = request.RequestUri!.ToString();
             Assert.Equal(1, uri.Count(character => character == '?'));
