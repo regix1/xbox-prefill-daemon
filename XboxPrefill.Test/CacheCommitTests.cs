@@ -82,7 +82,7 @@ public sealed class CacheCommitTests
                 AppId = app.AppId,
                 BuildVersion = "other-version"
             }));
-            Assert.Equal("success", run.Progress.GetPage().Items.Single().Result);
+            Assert.Equal("completed", run.Progress.GetPage().Items.Single().Result);
             Assert.Equal(1, run.Progress.Snapshot.CompletedApps);
             Assert.Equal(8, run.Progress.Snapshot.BytesTransferred);
             Assert.Equal("canceled", run.Progress.Snapshot.State);
@@ -94,6 +94,40 @@ public sealed class CacheCommitTests
             if (cancel != null) await cancel;
             File.Delete(path);
             directory.Delete();
+        }
+    }
+
+    [Fact]
+    public async Task StartReplyUsesRunningAndFinishedGamePagesAsCompleted()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        var path = Path.Combine(directory.FullName, "marker.json");
+        var handler = new AppInfoHandler(path, (source, target) => File.Move(source, target, true));
+        var protocol = new PrefillProtocol(1);
+        await using var commands = new SocketCommandInterface(0, protocol, (run, token) =>
+        {
+            run.OnDownloadProgress(new DownloadProgressInfo { AppId = "A", BytesDownloaded = 8, TotalBytes = 8 });
+            Assert.True(handler.MarkDownloadAsSuccessful(new AppInfo { AppId = "A", BuildVersion = "1" }, run,
+                new AppDownloadInfo { AppId = "A", TotalBytes = 8 }, token));
+            return Task.CompletedTask;
+        });
+        try
+        {
+            var reply = await commands.HandleCommandAsync(ConcurrentPrefillTests.Start("A", protocol), CancellationToken.None);
+            Assert.True(reply.Success);
+            var start = Assert.IsType<PrefillStart>(reply.Data);
+            Assert.Equal("running", start.State);
+            var owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface).GetField("_prefillOperation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(commands)!;
+            var result = await owner.WaitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Null(result.Exception);
+            var page = owner.GetOperation("A", 0, 100)!;
+            Assert.Equal("completed", page.Operation.State);
+            Assert.Equal("completed", page.Items.Single().Result);
+        }
+        finally
+        {
+            await commands.StopAsync();
+            directory.Delete(true);
         }
     }
 
@@ -126,7 +160,7 @@ public sealed class CacheCommitTests
             Assert.Equal("failed", page.Operation.State);
             Assert.Equal("cache-write-failed", page.Operation.Reason);
             Assert.Equal(0, page.Operation.CompletedApps);
-            Assert.NotEqual("success", page.Items.Single().Result);
+            Assert.NotEqual("completed", page.Items.Single().Result);
             Assert.Equal(original, File.ReadAllBytes(path));
             Assert.Null(saved.AppIsUpToDate(new AppInfo { AppId = "A", BuildVersion = "1" }));
             Assert.Single(directory.GetFiles());

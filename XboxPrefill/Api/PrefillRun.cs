@@ -90,7 +90,7 @@ public sealed class PrefillRun : IPrefillProgress
                 AppId = app.AppId,
                 Name = app.Name,
                 State = "completed",
-                Result = "success",
+                Result = "completed",
                 TotalBytes = app.TotalBytes,
                 CacheRevision = app.CacheRevision,
                 BytesTransferred = _bytes.GetValueOrDefault(app.AppId)
@@ -102,7 +102,7 @@ public sealed class PrefillRun : IPrefillProgress
     {
         var outcome = result switch
         {
-            AppDownloadResult.Success => "success",
+            AppDownloadResult.Success => "completed",
             AppDownloadResult.AlreadyUpToDate => "already_cached",
             AppDownloadResult.Skipped => "skipped",
             _ => "failed"

@@ -980,7 +980,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             {
                 RunId = request.Id,
                 DaemonInstanceId = _protocol.DaemonInstanceId,
-                State = admission.Replayed ? admission.Operation.State : "started"
+                State = admission.Replayed ? admission.Operation.State : "running"
             }
         };
     }
@@ -1401,7 +1401,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             OnLog(LogLevel.Error, message);
             BroadcastProgress(new PrefillProgressUpdate
             {
-                State = "error",
+                State = "failed",
                 ErrorMessage = message,
                 UpdatedAt = DateTime.UtcNow
             });

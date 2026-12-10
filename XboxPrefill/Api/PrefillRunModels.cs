@@ -7,7 +7,7 @@ public sealed class PrefillStart
     public bool Success => true;
     public string RunId { get; init; } = string.Empty;
     public string DaemonInstanceId { get; init; } = string.Empty;
-    public string State { get; init; } = "started";
+    public string State { get; init; } = "running";
 }
 
 public class ClearCacheResult
