@@ -12,6 +12,8 @@ namespace XboxPrefill
         {
             try
             {
+                // The cache folder is a volume, so the log stays out of the container layer and clearing the cache removes it.
+                FileLogger.LogFilePath = Path.Combine(AppConfig.TempDir, "app.log");
                 ParseHiddenFlags();
 
                 AnsiConsole.WriteLine($"XboxPrefill daemon v{ThisAssembly.Info.InformationalVersion}");
@@ -61,7 +63,8 @@ namespace XboxPrefill
             catch (Exception e)
             {
                 AnsiConsole.WriteLine($"Fatal error: {e.Message}");
-                if (AppConfig.DebugLogs)
+                // Not AppConfig: when its static constructor is what failed, reading it here throws again.
+                if (AnsiConsoleExtensions.WriteVerboseLogs)
                 {
                     AnsiConsole.WriteLine(e.StackTrace ?? string.Empty);
                 }
