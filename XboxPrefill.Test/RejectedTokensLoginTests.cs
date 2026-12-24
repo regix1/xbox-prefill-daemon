@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 using LancachePrefill.Common;
@@ -93,5 +94,51 @@ public sealed class RejectedTokensLoginTests : IDisposable
             "Log in succeeded with the titlehub token Xbox Live had just rejected, so the next prefill fails auth-lost again.");
         Assert.True(next.UpdateAuthorizationHeader != "XBL3.0 x=saved-uhs;rejected-update-token",
             "Log in succeeded with the package token Xbox Live had just rejected, so the next prefill fails auth-lost again.");
+    }
+
+    // A stop in the middle of a save must leave the earlier sign-in readable, so a save replaces the file. A second
+    // name for the old file shows which one happened: it still holds the old content, whole.
+    [Fact]
+    public void ASaveNeverWritesOverTheAccountFile()
+    {
+        File.WriteAllText(AccountPath, JsonSerializer.Serialize(new XboxAccount
+        {
+            RefreshToken = "saved-refresh-token",
+            XboxLiveToken = "rejected-titlehub-token",
+            XboxLiveExpiresAt = DateTime.UtcNow.AddHours(12),
+            UpdateToken = "rejected-update-token",
+            UpdateExpiresAt = DateTime.UtcNow.AddHours(12)
+        }, SerializationContext.Default.XboxAccount));
+        XboxAccountManager account = XboxAccountManager.LoadFromFile(AnsiConsole.Console, new LogoutClearsAccountTests.NeverCalledAuthProvider());
+        string before = File.ReadAllText(AccountPath);
+        string earlier = AccountPath + "." + Guid.NewGuid().ToString("N") + ".link";
+        CreateHardLink(AccountPath, earlier);
+        try
+        {
+            account.ExpireTokens();
+
+            Assert.Equal(before, File.ReadAllText(earlier));
+            XboxAccountManager next = XboxAccountManager.LoadFromFile(AnsiConsole.Console, new LogoutClearsAccountTests.NeverCalledAuthProvider());
+            Assert.True(next.HasRefreshToken);
+            Assert.Null(next.XstsExpiryUtc);
+            Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, Path.GetFileName(AccountPath) + ".*.tmp"));
+        }
+        finally
+        {
+            File.Delete(earlier);
+        }
+    }
+
+    private static void CreateHardLink(string existingFile, string linkPath)
+    {
+        ProcessStartInfo launch = OperatingSystem.IsWindows()
+            ? new ProcessStartInfo("cmd.exe") { ArgumentList = { "/c", "mklink", "/H", linkPath, existingFile } }
+            : new ProcessStartInfo("ln") { ArgumentList = { existingFile, linkPath } };
+        launch.RedirectStandardError = true;
+        using Process process = Process.Start(launch)
+            ?? throw new InvalidOperationException("Could not start the hard link command.");
+        string stderr = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, $"The hard link command ended with exit code {process.ExitCode}: {stderr}");
     }
 }

@@ -32,11 +32,8 @@ namespace XboxPrefill.Handlers
         /// <summary>
         /// Resolves the app's ProductId to a package manifest containing the full download queue + CDN host.
         /// </summary>
-        public Task<PackageManifest> ResolvePackageAsync(AppInfo app, CancellationToken cancellationToken = default)
-            => ResolvePackageAsync(app, null, cancellationToken);
-
         public async Task<PackageManifest> ResolvePackageAsync(
-            AppInfo app, PrefillRun? run, CancellationToken cancellationToken)
+            AppInfo app, PackageRequestCount requests, PrefillRun? run, CancellationToken cancellationToken)
         {
             var contentIds = await _xboxApi.GetContentIdsAsync(app.AppId, run, cancellationToken);
             if (contentIds.Count == 0)
@@ -51,7 +48,7 @@ namespace XboxPrefill.Handlers
             foreach (var contentId in contentIds)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var package = await _xboxApi.GetBasePackageAsync(contentId, run, cancellationToken);
+                var package = await _xboxApi.GetBasePackageAsync(contentId, requests, run, cancellationToken);
                 if (!package.PackageFound || package.PackageFiles == null)
                 {
                     continue;
@@ -112,7 +109,7 @@ namespace XboxPrefill.Handlers
             cancellationToken.ThrowIfCancellationRequested();
 
             manifest.QueuedRequests = queue;
-            _ansiConsole.LogMarkupVerbose($"Resolved {LightYellow(fileCount)} package files ({LightYellow(queue.Count)} slices) for {Magenta(app.Title)}");
+            _ansiConsole.LogMarkupVerbose($"Resolved {LightYellow(fileCount)} package files ({LightYellow(queue.Count)} slices) for {Magenta(app.Title.EscapeMarkup())}");
             return manifest;
         }
 

@@ -61,6 +61,16 @@ namespace XboxPrefill.Models.ApiResponses
     }
 
     /// <summary>
+    /// Error body of a 401 from the user and XSTS services. <c>XErr</c> says why the account was refused; the codes
+    /// exceed <see cref="int.MaxValue"/>.
+    /// </summary>
+    public sealed class XblAuthErrorResponse
+    {
+        [JsonPropertyName("XErr")]
+        public long XErr { get; set; }
+    }
+
+    /// <summary>
     /// Response from <c>xsts.auth.xboxlive.com/xsts/authorize</c>. The authorization header is
     /// built as <c>XBL3.0 x={uhs};{Token}</c> using the user-hash from <see cref="DisplayClaims"/>.
     /// </summary>

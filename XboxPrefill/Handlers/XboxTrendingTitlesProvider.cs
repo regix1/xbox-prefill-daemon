@@ -57,7 +57,7 @@ namespace XboxPrefill.Handlers
             // the whole "Top" prefill run.
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
-                _ansiConsole.LogMarkupLine($"[yellow]Failed to fetch Microsoft's most-played games page: {ex.Message}[/]");
+                _ansiConsole.LogMarkupLine($"[yellow]Failed to fetch Microsoft's most-played games page: {ex.Message.EscapeMarkup()}[/]");
                 return new List<string>();
             }
 

@@ -6,6 +6,7 @@ using LancachePrefill.Common;
 using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
+using XboxPrefill.Models.ApiResponses;
 using XboxPrefill.Models.Exceptions;
 
 namespace XboxPrefill.Test;
@@ -143,7 +144,120 @@ public sealed class LoginCancelTests
         Assert.Equal("Login canceled", response.Message);
     }
 
-    private sealed class PresentRecorder : IXboxAuthProvider
+    [Theory]
+    [InlineData(true, "new-refresh-token")]
+    [InlineData(false, null)]
+    public async Task ACancelAfterTheRefreshKeepsTheNewRefreshToken(bool hasSavedLogin, string? expected)
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var http = new CancelAfterTheTokenHandler(cancellation);
+        string? stored = null;
+        XboxAccountManager? account = null;
+        account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => stored = account!.Account.RefreshToken);
+        if (hasSavedLogin)
+        {
+            using XblRequestSigner signer = XblRequestSigner.CreateNew();
+            typeof(XboxAccountManager).GetProperty(nameof(XboxAccountManager.Account))!.SetValue(account,
+                new XboxAccount { RefreshToken = "old-refresh-token", DeviceKeyPkcs8 = signer.ExportPkcs8Base64() });
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => account.LoginAsync(cancellationToken: cancellation.Token).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(expected, stored);
+    }
+
+    [Fact]
+    public async Task ACancelOfTheCodeAfterARefusedAccountKeepsTheRenewedRefreshToken()
+    {
+        using var http = new RefusingXboxHandler(new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent("{\"error\":\"authorization_pending\"}")
+        });
+        using var cancellation = new CancellationTokenSource();
+        var presented = new PresentRecorder();
+        string? stored = null;
+        XboxAccountManager account = SavedAccount(http, presented, token => stored = token);
+
+        Task login = account.LoginAsync(cancellationToken: cancellation.Token);
+        await presented.Presented.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => login.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("renewed-refresh-token", stored);
+    }
+
+    [Fact]
+    public async Task ACodeForAnAccountThatIsRefusedTooNamesTheReasonAndIsNotStored()
+    {
+        using var http = new RefusingXboxHandler(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("{\"access_token\":\"code-access\",\"refresh_token\":\"code-refresh-token\"}")
+        });
+        string? stored = null;
+        XboxAccountManager account = SavedAccount(http, new PresentRecorder(), token => stored = token);
+
+        XboxLoginException refused = await Assert.ThrowsAsync<XboxLoginException>(
+            () => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Contains("banned", refused.Message, StringComparison.Ordinal);
+        Assert.Equal("renewed-refresh-token", stored);
+    }
+
+    private static XboxAccountManager SavedAccount(HttpMessageHandler http, PresentRecorder presented, Action<string?> onSave)
+    {
+        XboxAccountManager? account = null;
+        account = new XboxAccountManager(AnsiConsole.Console, presented, http, () => onSave(account!.Account.RefreshToken));
+        using XblRequestSigner signer = XblRequestSigner.CreateNew();
+        typeof(XboxAccountManager).GetProperty(nameof(XboxAccountManager.Account))!.SetValue(account,
+            new XboxAccount { RefreshToken = "old-refresh-token", DeviceKeyPkcs8 = signer.ExportPkcs8Base64() });
+        return account;
+    }
+
+    // Microsoft renews the saved sign-in and hands out a code, but Xbox refuses every account.
+    private sealed class RefusingXboxHandler(HttpResponseMessage codeReply) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.Host != "login.live.com")
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("{\"XErr\":2148916227}") };
+            }
+            if (request.RequestUri.AbsolutePath.EndsWith("oauth20_connect.srf", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"device_code\":\"test-device\",\"user_code\":\"TESTCODE\",\"verification_uri\":\"https://www.microsoft.com/link\",\"interval\":1,\"expires_in\":900}")
+                };
+            }
+            string form = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return form.Contains("device_code=", StringComparison.Ordinal)
+                ? codeReply
+                : new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"access_token\":\"renewed-access\",\"refresh_token\":\"renewed-refresh-token\"}")
+                };
+        }
+    }
+
+    // Microsoft hands out a token, then the person cancels while the Xbox tokens are being requested.
+    private sealed class CancelAfterTheTokenHandler(CancellationTokenSource cancellation) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.Host != "login.live.com")
+            {
+                cancellation.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            string json = request.RequestUri.AbsolutePath.EndsWith("oauth20_connect.srf", StringComparison.Ordinal)
+                ? "{\"device_code\":\"test-device\",\"user_code\":\"TESTCODE\",\"verification_uri\":\"https://www.microsoft.com/link\",\"interval\":1,\"expires_in\":900}"
+                : "{\"access_token\":\"test-access\",\"refresh_token\":\"new-refresh-token\"}";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+        }
+    }
+
+    internal sealed class PresentRecorder : IXboxAuthProvider
     {
         public TaskCompletionSource Presented { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

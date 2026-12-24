@@ -25,14 +25,8 @@ public sealed class TopFallbackCountTests
         var records = Path.Combine(Path.GetTempPath(), $"xbox-top-fallback-{Guid.NewGuid():N}.json");
         using var clients = new HttpClientFactory(AnsiConsole.Console, CreateAccountManager(),
             new CatalogHandler(Library, 1024), new CatalogHandler(Library, 1024));
-        var xboxApi = new XboxApi(AnsiConsole.Console, clients);
         using var rankingClient = new HttpClient(new RankingUnavailableHandler());
-        var session = (XboxManager)RuntimeHelpers.GetUninitializedObject(typeof(XboxManager));
-        SetField(session, "_authProvider", new SilentLogin());
-        SetField(session, "_xboxApi", xboxApi);
-        SetField(session, "_manifestHandler", new ManifestHandler(AnsiConsole.Console, xboxApi));
-        SetField(session, "_appInfoHandler", new AppInfoHandler(records, (source, target) => File.Move(source, target, true)));
-        SetField(session, "_httpClientFactory", clients);
+        XboxManager session = CreateSession(clients, records);
         SetField(session, "_trendingTitlesProvider", new XboxTrendingTitlesProvider(AnsiConsole.Console, rankingClient));
 
         await using var commands = new SocketCommandInterface(0, protocol, session.DownloadMultipleAppsAsync);
@@ -76,10 +70,23 @@ public sealed class TopFallbackCountTests
         }
     }
 
-    private static void SetField(object target, string name, object? value)
+    /// <summary>A signed-in session whose library, catalog and packages come from <paramref name="clients"/>.</summary>
+    internal static XboxManager CreateSession(HttpClientFactory clients, string records)
+    {
+        var xboxApi = new XboxApi(AnsiConsole.Console, clients);
+        var session = (XboxManager)RuntimeHelpers.GetUninitializedObject(typeof(XboxManager));
+        SetField(session, "_authProvider", new SilentLogin());
+        SetField(session, "_xboxApi", xboxApi);
+        SetField(session, "_manifestHandler", new ManifestHandler(AnsiConsole.Console, xboxApi));
+        SetField(session, "_appInfoHandler", new AppInfoHandler(records, (source, target) => File.Move(source, target, true)));
+        SetField(session, "_httpClientFactory", clients);
+        return session;
+    }
+
+    internal static void SetField(object target, string name, object? value)
         => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(target, value);
 
-    private static XboxAccountManager CreateAccountManager()
+    internal static XboxAccountManager CreateAccountManager()
     {
         var manager = (XboxAccountManager)Activator.CreateInstance(
             typeof(XboxAccountManager),

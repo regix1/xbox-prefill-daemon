@@ -202,13 +202,15 @@ public sealed class XboxPrefillApi : IDisposable
             }
 
             var results = new List<CdnInfo>();
+            int failedApps = 0;
+            var packageRequests = new PackageRequestCount();
             foreach (var app in allGames)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
                 try
                 {
-                    var manifest = await _xboxManager.GetManifestDownloadUrlAsync(app, cancellationToken);
+                    var manifest = await _xboxManager.GetManifestDownloadUrlAsync(app, packageRequests, cancellationToken);
                     results.Add(new CdnInfo
                     {
                         AppId = app.AppId,
@@ -226,17 +228,25 @@ public sealed class XboxPrefillApi : IDisposable
                 {
                     throw;
                 }
+                catch (XboxLoginException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     _progress.OnLog(LogLevel.Warning, $"Failed to get CDN info for {app.Title} ({app.AppId}): {ex.Message}");
-                    // Continue with other games
+                    // Continue with other games. Xbox did answer for a title without a package of its own, such as a
+                    // bundle edition, so that one is no failed read.
+                    if (ex is not ManifestException) { failedApps++; }
                 }
             }
 
+            packageRequests.ThrowIfAllForbidden();
             _progress.OnOperationCompleted("Fetching CDN info", timer.Elapsed);
             return new CdnInfoResult
             {
                 Apps = results,
+                FailedApps = failedApps,
                 Message = $"Retrieved CDN info for {results.Count} of {allGames.Count} games"
             };
         }
@@ -295,6 +305,7 @@ public sealed class XboxPrefillApi : IDisposable
 
             var apps = new List<AppStatus>();
             long totalDownloadSize = 0;
+            var packageRequests = new PackageRequestCount();
 
             foreach (var appId in selectedAppIds)
             {
@@ -310,10 +321,14 @@ public sealed class XboxPrefillApi : IDisposable
                 PackageManifest? manifest = null;
                 try
                 {
-                    manifest = await _xboxManager.GetManifestDownloadUrlAsync(game, cancellationToken);
+                    manifest = await _xboxManager.GetManifestDownloadUrlAsync(game, packageRequests, cancellationToken);
                     game.BuildVersion = manifest.Version;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (XboxLoginException)
                 {
                     throw;
                 }
@@ -326,23 +341,27 @@ public sealed class XboxPrefillApi : IDisposable
                 // older manager has no list, and then the container's own markers decide, as before.
                 var isUpToDate = CachedAppInput.IsUpToDateForStatus(cachedApps, appId, game.BuildVersion,
                     _xboxManager.IsAppUpToDate(game) == true);
-                long downloadSize = 0;
+                long? downloadSize = null;
 
                 if (manifest != null && !isUpToDate)
                 {
                     downloadSize = manifest.QueuedRequests.Sum(e => (long)e.DownloadSizeBytes);
                 }
 
-                totalDownloadSize += downloadSize;
+                bool sizeFailed = downloadSize == null && !isUpToDate;
+                totalDownloadSize += downloadSize ?? 0;
                 apps.Add(new AppStatus
                 {
                     AppId = appId,
                     Name = game.Title,
-                    DownloadSize = downloadSize,
-                    IsUpToDate = isUpToDate
+                    DownloadSize = downloadSize ?? 0,
+                    IsUpToDate = isUpToDate,
+                    UnavailableReason = sizeFailed ? "Failed to calculate size" : null,
+                    UnavailableReasonCode = sizeFailed ? "size-failed" : null
                 });
             }
 
+            packageRequests.ThrowIfAllForbidden();
             return new SelectedAppsStatus
             {
                 Apps = apps,
@@ -350,6 +369,10 @@ public sealed class XboxPrefillApi : IDisposable
             };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (XboxLoginException)
         {
             throw;
         }
@@ -513,6 +536,7 @@ public sealed class XboxPrefillApi : IDisposable
         }
 
         var gamesByAppId = allGames.ToDictionary(g => g.AppId, g => g, StringComparer.OrdinalIgnoreCase);
+        var packageRequests = new PackageRequestCount();
         var nextAppIndex = 0;
         for (; nextAppIndex < requestedApps.Count; nextAppIndex++)
         {
@@ -531,7 +555,7 @@ public sealed class XboxPrefillApi : IDisposable
             string currentRevision;
             try
             {
-                currentRevision = await _xboxManager.GetCurrentRevisionAsync(game, inspectionToken);
+                currentRevision = await _xboxManager.GetCurrentRevisionAsync(game, packageRequests, inspectionToken);
                 inspectionToken.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -639,6 +663,11 @@ public sealed class XboxPrefillApi : IDisposable
                     ? isUpToDate.Value ? CacheOutcome.Current : CacheOutcome.Outdated
                     : null
             });
+        }
+
+        if (!deadlineCancellation.IsCancellationRequested)
+        {
+            packageRequests.ThrowIfAllForbidden();
         }
 
         if (v2 && nextAppIndex < requestedApps.Count)

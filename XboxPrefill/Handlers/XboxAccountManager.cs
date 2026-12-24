@@ -204,10 +204,33 @@ namespace XboxPrefill.Handlers
                         "Xbox re-login required: the saved Microsoft refresh token is expired or invalid. Log in again.");
                 }
 
+                bool refreshed = accessToken != null;
                 accessToken ??= await DeviceCodeLoginAsync(cancellationToken);
 
-                await MintXstsTokensAsync(accessToken, cancellationToken);
-                await SetGamertagAsync(previousXuid, cancellationToken);
+                try
+                {
+                    try
+                    {
+                        await MintXstsTokensAsync(accessToken, cancellationToken);
+                    }
+                    catch (XboxLoginException ex) when (refreshed && interactive)
+                    {
+                        // Xbox refuses the saved account, and a refresh would bring back the same one at every sign-in,
+                        // so only a new code can sign in. The saved login stays stored until that code is accepted.
+                        _ansiConsole.LogMarkupLine($"{ex.Message} Asking for a new sign-in code...");
+                        Save();
+                        refreshed = false;
+                        accessToken = await DeviceCodeLoginAsync(cancellationToken);
+                        await MintXstsTokensAsync(accessToken, cancellationToken);
+                    }
+                    await SetGamertagAsync(previousXuid, cancellationToken);
+                }
+                catch when (refreshed)
+                {
+                    // Microsoft may have replaced the saved refresh token, so the new one is kept when a later step fails.
+                    Save();
+                    throw;
+                }
                 Save();
             }
             finally
@@ -554,7 +577,7 @@ namespace XboxPrefill.Handlers
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
             using var response = await _client.SendAsync(request, cancellationToken);
-            response.EnsureSuccessStatusCode();
+            await EnsureAccountAcceptedAsync(response, cancellationToken);
 
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
             var result = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.XblAuthResponse, cancellationToken);
@@ -622,7 +645,7 @@ namespace XboxPrefill.Handlers
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
             using var response = await _client.SendAsync(request, cancellationToken);
-            response.EnsureSuccessStatusCode();
+            await EnsureAccountAcceptedAsync(response, cancellationToken);
 
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
             var result = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.XstsTokenResponse, cancellationToken);
@@ -633,6 +656,43 @@ namespace XboxPrefill.Handlers
             return result;
         }
 
+        /// <summary>
+        /// The user and XSTS services answer 401 when Xbox refuses the account itself. That ends the sign-in, so it is
+        /// thrown as a lost sign-in that names the reason; any other failure stays a failed request.
+        /// </summary>
+        private static async Task EnsureAccountAcceptedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+        {
+            if (response.StatusCode != System.Net.HttpStatusCode.Unauthorized)
+            {
+                response.EnsureSuccessStatusCode();
+                return;
+            }
+
+            long? xErr = null;
+            try
+            {
+                await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+                XblAuthErrorResponse? error = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.XblAuthErrorResponse, cancellationToken);
+                xErr = error?.XErr;
+            }
+            catch (JsonException)
+            {
+                // A 401 without a JSON body names no reason.
+            }
+
+            throw new XboxLoginException(xErr switch
+            {
+                2148916227 => "This account is banned from Xbox Live.",
+                2148916233 => "This Microsoft account has no Xbox profile. Sign in once at xbox.com to create one, then try again.",
+                2148916234 => "This account has not accepted the current Xbox terms. Sign in at xbox.com to accept them, then try again.",
+                2148916235 => "Xbox Live is not available in this account's country or region.",
+                2148916236 or 2148916237 => "This account needs age verification in its country before it can use Xbox Live.",
+                2148916238 => "This is a child account. An adult must add it to a Microsoft family group before it can use Xbox Live.",
+                > 0 => $"Xbox refused the account (XErr {xErr}).",
+                _ => "Xbox refused the account (HTTP 401)."
+            });
+        }
+
         #endregion
 
         #region Persistence
@@ -641,40 +701,46 @@ namespace XboxPrefill.Handlers
         {
             var manager = new XboxAccountManager(ansiConsole, authProvider);
 
-            if (!File.Exists(AppConfig.AccountSettingsStorePath))
+            string rawContent;
+            try
             {
+                rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // Only a missing file means that no login is saved. Any other error is thrown, because the next
+                // sign-in would be saved over the login that could not be read.
                 return manager;
             }
 
-            var rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
-            if (TokenStorageEncryption.IsEncrypted(rawContent))
+            try
             {
-                try
+                if (TokenStorageEncryption.IsEncrypted(rawContent))
                 {
-                    var json = TokenStorageEncryption.Decrypt(rawContent);
+                    string json = TokenStorageEncryption.Decrypt(rawContent);
                     manager.Account = JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount);
                 }
-                catch (CryptographicException)
+                else
                 {
-                    // Store was encrypted under a key this container cannot reproduce (pre-key-file
-                    // build, or a lost key file). Discard and start fresh - the user must log in again
-                    // once; afterwards the key travels with the volume.
-                    ansiConsole.LogMarkupLine("Stored Xbox credentials could not be decrypted; discarded stale token store, please log in again.");
-                    try
-                    {
-                        File.Delete(AppConfig.AccountSettingsStorePath);
-                    }
-                    catch (Exception)
-                    {
-                        // Deletion is best-effort; a fresh Save() overwrites it anyway.
-                    }
+                    ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
+                    manager.Account = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.XboxAccount);
+                    manager.Save();
                 }
             }
-            else
+            catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
             {
-                ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
-                manager.Account = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.XboxAccount);
-                manager.Save();
+                // Store was encrypted under a key this container cannot reproduce (pre-key-file
+                // build, or a lost key file), or a stopped write left it cut off or empty. Discard and start
+                // fresh - the user must log in again once; afterwards the key travels with the volume.
+                ansiConsole.LogMarkupLine("Stored Xbox credentials could not be decrypted; discarded stale token store, please log in again.");
+                try
+                {
+                    File.Delete(AppConfig.AccountSettingsStorePath);
+                }
+                catch (Exception)
+                {
+                    // Deletion is best-effort; a fresh Save() overwrites it anyway.
+                }
             }
 
             return manager;
@@ -690,8 +756,23 @@ namespace XboxPrefill.Handlers
 
             var json = JsonSerializer.Serialize(Account, SerializationContext.Default.XboxAccount);
             var encrypted = TokenStorageEncryption.Encrypt(json);
-            File.WriteAllText(AppConfig.AccountSettingsStorePath, encrypted);
-            TokenStorageEncryption.SetRestrictivePermissions(AppConfig.AccountSettingsStorePath);
+            // A stop during the write leaves the old file whole, so the sign-in is never lost.
+            string temporary = AppConfig.AccountSettingsStorePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    TokenStorageEncryption.SetRestrictivePermissions(temporary);
+                    stream.Write(System.Text.Encoding.UTF8.GetBytes(encrypted));
+                    stream.Flush(true);
+                }
+                File.Move(temporary, AppConfig.AccountSettingsStorePath, overwrite: true);
+            }
+            finally
+            {
+                // A failed save leaves no partial copy in the config folder.
+                if (File.Exists(temporary)) { File.Delete(temporary); }
+            }
         }
 
         #endregion

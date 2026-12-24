@@ -470,7 +470,7 @@ public sealed class CacheStatusTests
         };
     }
 
-    private static int GetUnusedTcpPort()
+    internal static int GetUnusedTcpPort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -494,7 +494,7 @@ public sealed class CacheStatusTests
         await stream.FlushAsync();
     }
 
-    private static async Task<JsonDocument> ReadFrameAsync(NetworkStream stream)
+    internal static async Task<JsonDocument> ReadFrameAsync(NetworkStream stream)
     {
         var length = new byte[4];
         await stream.ReadExactlyAsync(length);
@@ -1272,7 +1272,7 @@ public sealed class CacheStatusTests
         }
 
         // Blocks the first written line that contains the text until the gate opens; other lines pass.
-        private sealed class HeldLine(string text)
+        internal sealed class HeldLine(string text)
         {
             private int _held;
 

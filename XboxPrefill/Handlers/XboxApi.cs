@@ -162,10 +162,10 @@ namespace XboxPrefill.Handlers
         /// Requires the device-bearing update token AND a per-request Signature (else the service 403s).
         /// </summary>
         public Task<GetBasePackageResponse> GetBasePackageAsync(string contentId, CancellationToken cancellationToken = default)
-            => GetBasePackageAsync(contentId, null, cancellationToken);
+            => GetBasePackageAsync(contentId, new PackageRequestCount(), null, cancellationToken);
 
         public async Task<GetBasePackageResponse> GetBasePackageAsync(
-            string contentId, PrefillRun? run, CancellationToken cancellationToken)
+            string contentId, PackageRequestCount requests, PrefillRun? run, CancellationToken cancellationToken)
         {
             await _httpClientFactory.CatalogGate.WaitAsync(cancellationToken);
             try
@@ -182,12 +182,15 @@ namespace XboxPrefill.Handlers
                 using var permit = run == null ? null : await run.AcquireAsync(cancellationToken);
                 request.Headers.Add("x-xbl-contract-version", "1");
 
+                requests.Sent++;
                 using var response = await httpClient.SendAsync(
                     request,
                     HttpCompletionOption.ResponseHeadersRead,
                     cancellationToken);
-                if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                     throw new XboxLoginException("Xbox package authorization was rejected. Log in again.");
+                // A 403 can be about this one game, so it fails this game and the command decides after its last one.
+                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden) requests.Forbidden++;
                 response.EnsureSuccessStatusCode();
 
                 using var bodyDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

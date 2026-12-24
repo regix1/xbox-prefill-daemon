@@ -94,7 +94,6 @@ namespace XboxPrefill.Handlers
 
         public void Dispose()
         {
-            CatalogGate.Dispose();
             _sharedClient.Dispose();
             AnonymousClient.Dispose();
         }

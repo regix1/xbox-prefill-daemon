@@ -137,6 +137,7 @@ namespace XboxPrefill
             _ansiConsole.WriteLine();
 
             _progress.OnLog(LogLevel.Info, $"Starting prefill of {appIdsToDownload.Count} apps");
+            var packageRequests = new PackageRequestCount();
 
             foreach (var appId in appIdsToDownload.Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -157,9 +158,11 @@ namespace XboxPrefill
                         ? new AppInfo { AppId = appId, Title = owned.Title, Pfn = owned.Pfn, LastTimePlayed = owned.LastTimePlayed }
                         : new AppInfo { AppId = appId, Title = appId };
 
-                    await DownloadSingleAppAsync(app, force, cancellationToken);
+                    await DownloadSingleAppAsync(app, packageRequests, force, cancellationToken);
                 }
-                catch (OperationCanceledException)
+                // A request that got no answer in time also throws a cancel exception, without the run's token set.
+                // That is one failed game, so it goes to the last arm.
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     // Propagate cancellation - don't treat it as a download error
                     throw;
@@ -193,6 +196,7 @@ namespace XboxPrefill
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            packageRequests.ThrowIfAllForbidden();
             _ansiConsole.LogMarkupLine("Prefill complete!");
             _prefillSummaryResult.RenderSummaryTable(_ansiConsole);
 
@@ -267,7 +271,7 @@ namespace XboxPrefill
             return rankedOwnedAppIds;
         }
 
-        private async Task DownloadSingleAppAsync(AppInfo app, bool force = false, CancellationToken cancellationToken = default)
+        private async Task DownloadSingleAppAsync(AppInfo app, PackageRequestCount packageRequests, bool force = false, CancellationToken cancellationToken = default)
         {
             _progress.OnLog(LogLevel.Info, $"Starting download: {app.Title} ({app.AppId})");
 
@@ -275,7 +279,7 @@ namespace XboxPrefill
             PackageManifest manifest;
             try
             {
-                manifest = await _manifestHandler.ResolvePackageAsync(app, _run, cancellationToken);
+                manifest = await _manifestHandler.ResolvePackageAsync(app, packageRequests, _run, cancellationToken);
                 app.BuildVersion = manifest.Version;
                 _progress.OnLog(LogLevel.Info, $"Resolved package for {app.Title}: version {manifest.Version}, CDN host {manifest.CdnHost}");
             }
@@ -385,9 +389,9 @@ namespace XboxPrefill
         /// </summary>
         public bool? IsAppUpToDate(AppInfo app) => _appInfoHandler.AppIsUpToDate(app);
 
-        public async Task<string> GetCurrentRevisionAsync(AppInfo app, CancellationToken cancellationToken = default)
+        public async Task<string> GetCurrentRevisionAsync(AppInfo app, PackageRequestCount packageRequests, CancellationToken cancellationToken = default)
         {
-            var manifest = await _manifestHandler.ResolvePackageAsync(app, null, cancellationToken);
+            PackageManifest manifest = await _manifestHandler.ResolvePackageAsync(app, packageRequests, null, cancellationToken);
             return manifest.Version;
         }
 
@@ -396,9 +400,10 @@ namespace XboxPrefill
         /// </summary>
         public async Task<PackageManifest> GetManifestDownloadUrlAsync(
             AppInfo app,
+            PackageRequestCount packageRequests,
             CancellationToken cancellationToken = default)
         {
-            return await _manifestHandler.ResolvePackageAsync(app, cancellationToken);
+            return await _manifestHandler.ResolvePackageAsync(app, packageRequests, null, cancellationToken);
         }
 
         public void Dispose()

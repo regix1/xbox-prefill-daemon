@@ -100,10 +100,10 @@ public sealed class SelectedAppsEstimateTests : IDisposable
         return api;
     }
 
-    private static void SetField(object target, string name, object? value)
+    internal static void SetField(object target, string name, object? value)
         => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(target, value);
 
-    private static XboxAccountManager CreateAccountManager()
+    internal static XboxAccountManager CreateAccountManager()
     {
         var manager = (XboxAccountManager)Activator.CreateInstance(
             typeof(XboxAccountManager),

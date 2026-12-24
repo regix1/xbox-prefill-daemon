@@ -319,7 +319,7 @@ public sealed class DaemonCommandTests
 
     // The client side of the daemon's credential exchange: P-256 ECDH, HKDF-SHA256 salted with the challenge id,
     // then AES-GCM over the auto-login JSON.
-    private static CommandRequest EncryptedAutoLogin()
+    internal static CommandRequest EncryptedAutoLogin()
     {
         var challenge = SecureCredentialExchange.CreateChallenge("auto-login");
         var serverPublicKey = Convert.FromBase64String(challenge.ServerPublicKey);

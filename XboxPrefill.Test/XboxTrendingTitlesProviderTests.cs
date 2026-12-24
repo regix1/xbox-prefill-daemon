@@ -1,4 +1,6 @@
 using System.Collections.Generic;
+using System.Net;
+using Spectre.Console;
 using XboxPrefill.Handlers;
 
 namespace XboxPrefill.Test
@@ -72,6 +74,23 @@ namespace XboxPrefill.Test
             var productIds = XboxTrendingTitlesProvider.ExtractProductIds(html, maxItems: 25);
 
             Assert.Empty(productIds);
+        }
+
+        [Fact]
+        public async Task ARefusalWithSquareBracketsInItsReasonReturnsAnEmptyList()
+        {
+            using var client = new HttpClient(new BusyStoreHandler());
+            var trending = new XboxTrendingTitlesProvider(AnsiConsole.Console, client);
+
+            Assert.Empty(await trending.GetTrendingProductIdsAsync(maxItems: 25));
+        }
+
+        private sealed class BusyStoreHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { ReasonPhrase = "Busy [x]" });
+            }
         }
     }
 }

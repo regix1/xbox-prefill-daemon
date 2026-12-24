@@ -38,6 +38,9 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     // Interlocked, never a plain read/increment.
     private long _loginGeneration;
 
+    // The generation of the last logout. Only a login that began before it may delete the saved sign-in when it ends.
+    private long _logoutGeneration;
+
     // Held while a login task checks its generation and changes shared login state, and while a new
     // sign-in, logout or cancel bumps the generation and takes that state over, so neither lands in
     // the middle of the other.
@@ -135,6 +138,8 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     {
         _progress.OnLog(LogLevel.Debug, $"Processing command: {request.Type} (ID: {request.Id})");
 
+        XboxPrefillApi? api = _api;
+
         if (!_isLoggedIn && !PreLoginCommands.Contains(request.Type))
         {
             return new CommandResponse
@@ -149,7 +154,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
         try
         {
-            return request.Type.ToLowerInvariant() switch
+            CommandResponse response = request.Type.ToLowerInvariant() switch
             {
                 "login" => await HandleLoginAsync(request, cancellationToken),
                 "logout" => await HandleLogoutAsync(request, cancellationToken),
@@ -178,10 +183,30 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                     CompletedAt = DateTime.UtcNow
                 }
             };
+            return SessionEnded(request, api) ? SignedOut(request) : response;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (Exception ex) when (SessionEnded(request, api))
+        {
+            _progress.OnLog(LogLevel.Info, $"Command {request.Type} ended by a sign-out: {ex.Message}");
+            return SignedOut(request);
+        }
+        catch (XboxLoginException ex)
+        {
+            _progress.OnLog(LogLevel.Error, $"Error handling command {request.Type}: {ex.Message}");
+            await LoseSignInAsync(api);
+            return new CommandResponse
+            {
+                Id = request.Id,
+                Success = false,
+                Error = ex.Message,
+                ErrorCode = "auth-lost",
+                RequiresLogin = true,
+                CompletedAt = DateTime.UtcNow
+            };
         }
         catch (Exception ex)
         {
@@ -195,6 +220,49 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 CompletedAt = DateTime.UtcNow
             };
         }
+    }
+
+    // A log out waits for the runs but not for the reads, so the session a read started on can end under it.
+    private bool SessionEnded(CommandRequest request, XboxPrefillApi? api)
+        => (!_isLoggedIn || api is { IsInitialized: false }) && SelectCommandLane(request) == DaemonCommandLane.Concurrent;
+
+    private static CommandResponse SignedOut(CommandRequest request) => new()
+    {
+        Id = request.Id,
+        Success = false,
+        Error = "Authentication required. Please login first.",
+        ErrorCode = "auth-lost",
+        RequiresLogin = true,
+        CompletedAt = DateTime.UtcNow
+    };
+
+    /// <summary>
+    /// Signs the daemon out after Xbox Live refused the session's tokens: they are dropped, so the next login mints new
+    /// ones, and every run ends as auth-lost. Only the first refusal of the session that is still in place counts; a
+    /// command can outlive its session and must not end the one that replaced it.
+    /// </summary>
+    private async Task LoseSignInAsync(XboxPrefillApi? api)
+    {
+        lock (_loginLock)
+        {
+            if (!ReferenceEquals(api, _api) || _authLost) { return; }
+            _authLost = true;
+            try
+            {
+                api?.ExpireTokens();
+            }
+            catch (Exception ex)
+            {
+                _progress.OnLog(LogLevel.Warning, $"Could not drop the refused tokens from disk: {ex.Message}");
+            }
+            _isLoggedIn = false;
+        }
+        foreach (PrefillRun active in _runs.Values)
+        {
+            active.TryChooseTerminal("failed", "auth-lost");
+            _prefillOperation.Cancel(active.OperationId, _protocol.DaemonInstanceId);
+        }
+        await BroadcastStatusAsync("auth-required", "Xbox authentication is required");
     }
 
     private static DaemonCommandLane SelectCommandLane(CommandRequest request)
@@ -274,7 +342,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                     if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                     {
                         _progress.OnLog(LogLevel.Info, "Login superseded by logout - discarding orphaned session");
-                        DisposeOrphanedApi(api);
+                        DisposeOrphanedApi(api, loginGeneration);
                         return;
                     }
 
@@ -293,7 +361,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 _progress.OnLog(LogLevel.Info, "Login canceled");
                 if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                 {
-                    DisposeOrphanedApi(api);
+                    DisposeOrphanedApi(api, loginGeneration);
                     return;
                 }
                 // The flag stays up until the push is out, so no status read between them says no sign-in
@@ -313,7 +381,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 {
                     if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                     {
-                        DisposeOrphanedApi(api);
+                        DisposeOrphanedApi(api, loginGeneration);
                         return;
                     }
                     // Marks this sign-in over, so a new one may start during the push and own the cleanup.
@@ -354,9 +422,13 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         CommandRequest request,
         CancellationToken cancellationToken)
     {
+        // Before anything ends: when the saved login cannot be deleted this throws, the log out is answered as failed,
+        // and the session stays as it was. The delete below catches what a sign-in or a run still saves until then.
+        EraseAccountStore();
+
         // Bump the generation so any login task still unwinding (or one that never observes
         // the cancellation below) cannot resurrect _isLoggedIn/_api once it finally settles.
-        lock (_loginLock) Interlocked.Increment(ref _loginGeneration);
+        lock (_loginLock) Interlocked.Exchange(ref _logoutGeneration, Interlocked.Increment(ref _loginGeneration));
 
         // Logout while a login is in progress: cancel it the same way cancel-login does, then
         // fall through to the same cleanup + credential wipe below (cancel-then-forget). Xbox
@@ -675,7 +747,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                     if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                     {
                         _progress.OnLog(LogLevel.Info, "Auto-login superseded by logout - discarding orphaned session");
-                        DisposeOrphanedApi(api);
+                        DisposeOrphanedApi(api, loginGeneration);
                         return;
                     }
 
@@ -692,7 +764,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 _progress.OnLog(LogLevel.Info, "Auto-login canceled");
                 if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                 {
-                    DisposeOrphanedApi(api);
+                    DisposeOrphanedApi(api, loginGeneration);
                     return;
                 }
                 await BroadcastStatusAsync("awaiting-login", "Auto-login canceled - ready for new attempt");
@@ -710,7 +782,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 {
                     if (loginGeneration != Interlocked.Read(ref _loginGeneration))
                     {
-                        DisposeOrphanedApi(api);
+                        DisposeOrphanedApi(api, loginGeneration);
                         return;
                     }
                     // Marks this sign-in over, so a new one may start during the push and own the cleanup.
@@ -934,16 +1006,8 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 }
                 catch (XboxLoginException)
                 {
-                    _authLost = true;
-                    _isLoggedIn = false;
-                    foreach (var active in _runs.Values)
-                    {
-                        active.TryChooseTerminal("failed", "auth-lost");
-                        _prefillOperation.Cancel(active.OperationId, _protocol.DaemonInstanceId);
-                    }
-                    // Xbox Live refused these tokens before their stored expiry, so the next login must mint new ones.
-                    // No api exists when a run executes through the injected executor, which EnsureLoggedIn accepts.
-                    api?.ExpireTokens();
+                    run.TryChooseTerminal("failed", "auth-lost");
+                    await LoseSignInAsync(api);
                     throw;
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -1191,21 +1255,19 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             _api?.Dispose();
         }
         catch (Exception ex) { _progress.OnLog(LogLevel.Debug, $"Error during API cleanup: {ex.Message}"); }
-        _api = null;
         _isLoggedIn = false;
+        _api = null;
         _isLoggingIn = false;
     }
 
     /// <summary>
-    /// Tears down an api instance that lost the generation race (superseded by a logout) without
+    /// Tears down an api instance that lost the generation race (superseded by a logout or a cancel) without
     /// touching any of the shared fields, since a newer login/logout cycle may already own them.
-    /// Also erases the account store: session 20260703-221336-2070027597 (RC6) confirmed that
-    /// <see cref="Handlers.XboxAccountManager.LoginAsync"/>/<c>ImportAndLoginAsync</c> call Save()
-    /// BEFORE this generation check runs, so an orphaned login that raced past a logout can still
-    /// persist fresh tokens to disk. Erasing here closes that resurrection window; the erase is
-    /// idempotent (both files may already be gone from the logout that superseded this task).
+    /// After a logout it also erases the account store: <see cref="Handlers.XboxAccountManager.LoginAsync"/> and
+    /// <c>ImportAndLoginAsync</c> save before the generation check runs, so a login that raced past the logout
+    /// can still have written tokens. A cancel keeps the files, so the next login needs no new code.
     /// </summary>
-    private static void DisposeOrphanedApi(XboxPrefillApi api)
+    private void DisposeOrphanedApi(XboxPrefillApi api, long loginGeneration)
     {
         try
         {
@@ -1214,33 +1276,33 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         }
         catch { /* ignore cleanup errors for a discarded orphan */ }
 
-        EraseAccountStore();
+        if (Interlocked.Read(ref _logoutGeneration) > loginGeneration)
+        {
+            try { EraseAccountStore(); }
+            catch (Exception ex) { _progress.OnLog(LogLevel.Warning, $"Could not remove account credentials from disk: {ex.Message}"); }
+        }
     }
 
     /// <summary>
     /// Deletes the persisted account file and its storage.key. Shared by <see cref="HandleLogoutAsync"/>
     /// (explicit logout) and <see cref="DisposeOrphanedApi"/> (superseded-login resurrection guard) -
-    /// session 20260703-221336-2070027597 (RC6). Best-effort: both files may already be absent.
+    /// session 20260703-221336-2070027597 (RC6). Both files may already be absent. Throws when the account file
+    /// cannot be deleted, so that a logout never reports a login as forgotten while it is still saved.
     /// </summary>
-    private static void EraseAccountStore(IPrefillProgress? progress = null)
+    private static void EraseAccountStore(SocketProgress? progress = null)
     {
-        TryDeleteAccountStoreFile(AppConfig.AccountSettingsStorePath, "Account credentials", progress);
-        TryDeleteAccountStoreFile(Path.Combine(AppConfig.ConfigDir, "storage.key"), "Storage key", progress);
-    }
+        try { File.Delete(AppConfig.AccountSettingsStorePath); }
+        catch (DirectoryNotFoundException) { /* Without its folder no login is saved. */ }
+        progress?.OnLog(LogLevel.Info, "No account credentials are left on disk");
 
-    private static void TryDeleteAccountStoreFile(string path, string label, IPrefillProgress? progress)
-    {
+        string keyPath = Path.Combine(AppConfig.ConfigDir, "storage.key");
         try
         {
-            if (File.Exists(path))
-            {
-                File.Delete(path);
-                progress?.OnLog(LogLevel.Info, $"{label} removed from disk");
-            }
+            if (File.Exists(keyPath)) File.Delete(keyPath);
         }
         catch (Exception ex)
         {
-            progress?.OnLog(LogLevel.Warning, $"Could not remove {label.ToLowerInvariant()} from disk: {ex.Message}");
+            progress?.OnLog(LogLevel.Warning, $"Could not remove storage key from disk: {ex.Message}");
         }
     }
 

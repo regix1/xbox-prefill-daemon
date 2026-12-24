@@ -13,6 +13,7 @@ namespace XboxPrefill
     [JsonSerializable(typeof(XblDeviceAuthRequest))]
     [JsonSerializable(typeof(XstsAuthRequest))]
     [JsonSerializable(typeof(XblAuthResponse))]
+    [JsonSerializable(typeof(XblAuthErrorResponse))]
     [JsonSerializable(typeof(XstsTokenResponse))]
     [JsonSerializable(typeof(XboxProfileResponse))]
     // Catalog + package resolution
