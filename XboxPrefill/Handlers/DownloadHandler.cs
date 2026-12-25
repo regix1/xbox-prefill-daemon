@@ -336,10 +336,12 @@ namespace XboxPrefill.Handlers
                         Interlocked.Add(ref _bytesTransferred, bytesRead);
                         Interlocked.Add(ref bytesDownloaded, bytesRead);
                         bodyIdleCts.CancelAfter(BodyIdleTimeout); // reset the idle window on each successful read
-                        if (debugMapping)
-                        {
-                            sliceBytesRead += bytesRead;
-                        }
+                        sliceBytesRead += bytesRead;
+                    }
+                    // A cache whose origin takes no ranges answers with the whole file, which holds the slice.
+                    if (sliceBytesRead < (long)chunk.DownloadSizeBytes)
+                    {
+                        throw new IOException("The slice response was shorter than its expected length.");
                     }
 
                     // [MAP] completion: when this file's LAST slice finishes, log bytes received vs file size so a human

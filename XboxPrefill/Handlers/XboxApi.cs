@@ -82,7 +82,13 @@ namespace XboxPrefill.Handlers
                         "Xbox Live is unreachable or not responding right now, so the title list could not be read. Try again in a few minutes.");
                 }
 
-                var prefillable = (titleHub?.Titles ?? new List<TitleHubTitle>())
+                // An account without games gets an empty list. An answer without the list did not answer the question.
+                if (titleHub?.Titles == null)
+                {
+                    throw new HttpRequestException("Xbox Live answered the owned titles request without a title list. Try again in a few minutes.");
+                }
+
+                List<TitleHubTitle> prefillable = titleHub.Titles
                     .Where(t => !string.IsNullOrEmpty(t.Pfn) && !string.IsNullOrEmpty(t.ProductId))
                     .GroupBy(t => t.ProductId, StringComparer.OrdinalIgnoreCase)
                     .Select(g => g.First())

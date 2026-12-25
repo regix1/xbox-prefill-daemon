@@ -49,9 +49,15 @@ namespace XboxPrefill.Handlers
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var package = await _xboxApi.GetBasePackageAsync(contentId, requests, run, cancellationToken);
-                if (!package.PackageFound || package.PackageFiles == null)
+                // The catalog also names packages that the package service does not hold.
+                if (!package.PackageFound)
                 {
                     continue;
+                }
+                // An empty list is an answer, and a game without a file in any package fails below.
+                if (package.PackageFiles == null)
+                {
+                    throw new InvalidDataException($"Xbox sent package {contentId} of product {app.AppId} ({app.Title}) without its file list.");
                 }
 
                 if (string.IsNullOrEmpty(manifest.Version) && !string.IsNullOrEmpty(package.Version))
@@ -67,11 +73,19 @@ namespace XboxPrefill.Handlers
                     {
                         continue;
                     }
+                    if (string.IsNullOrEmpty(file.FileName)
+                        || string.IsNullOrEmpty(file.RelativeUrl)
+                        || file.CdnRootPaths == null
+                        || file.CdnRootPaths.Length == 0
+                        || string.IsNullOrEmpty(file.CdnRootPaths[0]))
+                    {
+                        throw new InvalidDataException($"Xbox sent a file of package {contentId} of product {app.AppId} ({app.Title}) without its name or address.");
+                    }
 
                     // Join the FULL CDN root (scheme + host + ANY path) with the file's RelativeUrl, exactly as the
                     // spec requires: CdnRootPaths[0].TrimEnd('/') + "/" + RelativeUrl.TrimStart('/'). Any path
                     // component carried by CdnRootPaths[0] must be preserved (it is part of the upstream path).
-                    var cdnRoot = file.CdnRootPaths![0].TrimEnd('/');
+                    var cdnRoot = file.CdnRootPaths[0].TrimEnd('/');
                     var fullUpstreamUrl = $"{cdnRoot}/{file.RelativeUrl.TrimStart('/')}";
                     var upstreamUri = new Uri(fullUpstreamUrl);
 
@@ -162,16 +176,6 @@ namespace XboxPrefill.Handlers
         }
 
         private static bool ShouldSkip(PackageFile file)
-        {
-            if (string.IsNullOrEmpty(file.FileName)
-                || string.IsNullOrEmpty(file.RelativeUrl)
-                || file.CdnRootPaths == null
-                || file.CdnRootPaths.Length == 0
-                || string.IsNullOrEmpty(file.CdnRootPaths[0]))
-            {
-                return true;
-            }
-            return ExcludedExtensions.Any(ext => file.FileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
-        }
+            => ExcludedExtensions.Any(ext => file.FileName?.EndsWith(ext, StringComparison.OrdinalIgnoreCase) == true);
     }
 }
