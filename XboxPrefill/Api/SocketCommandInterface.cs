@@ -55,6 +55,10 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     // starts after the reply.
     private Task _failurePush = Task.CompletedTask;
 
+    // The message that the account was refused. A sign-in starts only once it is out, so no client reads it after the
+    // new sign-in's first message and takes it as the ending of that sign-in.
+    private Task _refusalPush = Task.CompletedTask;
+
     // A sign-in whose failure is only being pushed is over: a new one may start and take over its cleanup.
     private bool LoginRunning
         => _isLoggingIn && Interlocked.Read(ref _failedLoginGeneration) != Interlocked.Read(ref _loginGeneration);
@@ -243,6 +247,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     /// </summary>
     private async Task LoseSignInAsync(XboxPrefillApi? api)
     {
+        var refusalPush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_loginLock)
         {
             if (!ReferenceEquals(api, _api) || _authLost) { return; }
@@ -255,14 +260,23 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             {
                 _progress.OnLog(LogLevel.Warning, $"Could not drop the refused tokens from disk: {ex.Message}");
             }
+            // Before the flag: a login that sees it down waits for this message.
+            _refusalPush = refusalPush.Task;
             _isLoggedIn = false;
         }
-        foreach (PrefillRun active in _runs.Values)
+        try
         {
-            active.TryChooseTerminal("failed", "auth-lost");
-            _prefillOperation.Cancel(active.OperationId, _protocol.DaemonInstanceId);
+            foreach (PrefillRun active in _runs.Values)
+            {
+                active.TryChooseTerminal("failed", "auth-lost");
+                _prefillOperation.Cancel(active.OperationId, _protocol.DaemonInstanceId);
+            }
+            await BroadcastStatusAsync("auth-required", "Xbox authentication is required");
         }
-        await BroadcastStatusAsync("auth-required", "Xbox authentication is required");
+        finally
+        {
+            refusalPush.SetResult();
+        }
     }
 
     private static DaemonCommandLane SelectCommandLane(CommandRequest request)
@@ -276,37 +290,39 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             _ => DaemonCommandLane.Serialized
         };
 
-    private Task<CommandResponse> HandleLoginAsync(CommandRequest request, CancellationToken cancellationToken)
+    private async Task<CommandResponse> HandleLoginAsync(CommandRequest request, CancellationToken cancellationToken)
     {
         if (_isLoggedIn)
         {
             _progress.OnLog(LogLevel.Info, "Already logged in");
-            return Task.FromResult(new CommandResponse
+            return new CommandResponse
             {
                 Id = request.Id,
                 Success = true,
                 Message = "Already logged in",
                 CompletedAt = DateTime.UtcNow
-            });
+            };
         }
 
         if (LoginRunning)
         {
             _progress.OnLog(LogLevel.Info, "Login already in progress");
-            return Task.FromResult(new CommandResponse
+            return new CommandResponse
             {
                 Id = request.Id,
                 Success = true,
                 Message = "Login already in progress",
                 CompletedAt = DateTime.UtcNow
-            });
+            };
         }
 
         if (_prefillOperation.IsRunning)
         {
-            return Task.FromResult(new CommandResponse { Id = request.Id, Success = false, Error = "Active runs are still draining.", ErrorCode = "prefill-active" });
+            return new CommandResponse { Id = request.Id, Success = false, Error = "Active runs are still draining.", ErrorCode = "prefill-active" };
         }
 
+        Task refusalPush = _refusalPush;
+        await refusalPush;
         var api = new XboxPrefillApi(
             _authProvider,
             _progress,
@@ -409,13 +425,13 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             }
         }, loginCts.Token);
 
-        return Task.FromResult(new CommandResponse
+        return new CommandResponse
         {
             Id = request.Id,
             Success = true,
             Message = "Login started - awaiting credentials",
             CompletedAt = DateTime.UtcNow
-        });
+        };
     }
 
     private async Task<CommandResponse> HandleLogoutAsync(
@@ -712,6 +728,8 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         {
             return new CommandResponse { Id = request.Id, Success = false, Error = "Active runs are still draining.", ErrorCode = "prefill-active" };
         }
+        Task refusalPush = _refusalPush;
+        await refusalPush;
         var api = new XboxPrefillApi(
             _authProvider,
             _progress,

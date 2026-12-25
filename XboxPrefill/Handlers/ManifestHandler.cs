@@ -44,6 +44,7 @@ namespace XboxPrefill.Handlers
             var manifest = new PackageManifest();
             var queue = new List<QueuedRequest>();
             int fileCount = 0;
+            bool emptyPackage = false;
 
             foreach (var contentId in contentIds)
             {
@@ -54,11 +55,13 @@ namespace XboxPrefill.Handlers
                 {
                     continue;
                 }
-                // An empty list is an answer, and a game without a file in any package fails below.
+                // An empty list is an answer as long as another package names a file; without one the game fails below.
                 if (package.PackageFiles == null)
                 {
                     throw new InvalidDataException($"Xbox sent package {contentId} of product {app.AppId} ({app.Title}) without its file list.");
                 }
+
+                emptyPackage |= package.PackageFiles.Count == 0;
 
                 if (string.IsNullOrEmpty(manifest.Version) && !string.IsNullOrEmpty(package.Version))
                 {
@@ -113,6 +116,11 @@ namespace XboxPrefill.Handlers
 
             if (queue.Count == 0)
             {
+                // A package that was found gave nothing to download, although no file of it is left out on purpose.
+                if (emptyPackage || fileCount > 0)
+                {
+                    throw new InvalidDataException($"Xbox sent a package of product {app.AppId} ({app.Title}) without any file to download.");
+                }
                 throw new ManifestException($"Package for product {app.AppId} ({app.Title}) contained no downloadable files.");
             }
 

@@ -204,7 +204,7 @@ public sealed class ApiAuthAndTimeoutTests
         return api;
     }
 
-    private sealed class CatalogOverrideHandler(
+    internal sealed class CatalogOverrideHandler(
         HttpMessageHandler inner,
         Func<HttpRequestMessage, HttpResponseMessage?> overrideResponse) : HttpMessageHandler
     {

@@ -143,8 +143,14 @@ namespace XboxPrefill.Handlers
                         "The Store catalog service is unreachable or not responding right now. Try again in a few minutes.");
                 }
 
+                // A product without a package is answered with an empty list. Without the list the product was not read.
+                if (catalog?.Products == null)
+                {
+                    throw new InvalidDataException($"The Microsoft Store catalog answered for product '{productId}' without a product list. Try again in a few minutes.");
+                }
+
                 var contentIds = new List<string>();
-                foreach (var product in catalog?.Products ?? new List<DisplayCatalogProduct>())
+                foreach (var product in catalog.Products)
                 {
                     foreach (var skuAvailability in product.DisplaySkuAvailabilities ?? new List<DisplaySkuAvailability>())
                     {

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using LancachePrefill.Common;
 using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
@@ -25,6 +26,31 @@ public sealed class UnpackagedGameTests
         using JsonDocument reply = JsonDocument.Parse(
             JsonSerializer.Serialize(paths, DaemonSerializationContext.Default.CdnInfoResult));
         Assert.Equal(0, reply.RootElement.GetProperty("failedApps").GetInt32());
+    }
+
+    // A package that Xbox found and sent without any file is a read that failed, so its reason is not the bundle's.
+    [Theory]
+    [InlineData("BUNDLE", CacheReason.ManifestUnavailable)]
+    [InlineData("EMPTY", CacheReason.InspectionFailed)]
+    public async Task TheCacheCheckTellsAGameWithoutAPackageFromAnEmptyPackage(string appId, CacheReason reason)
+    {
+        // The package of EMPTY holds no file.
+        using var packages = new ApiAuthAndTimeoutTests.CatalogOverrideHandler(new CatalogHandler(["BUNDLE", "G2"], 1024),
+            request => request.RequestUri!.AbsolutePath.EndsWith("/content-EMPTY", StringComparison.Ordinal)
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"PackageFound":true,"PackageFiles":[]}""")
+                }
+                : null);
+        using var clients = new HttpClientFactory(AnsiConsole.Console, SelectedAppsEstimateTests.CreateAccountManager(),
+            packages, new BundleCatalogHandler());
+        using XboxPrefillApi api = ApiAuthAndTimeoutTests.CreateApi(clients, []);
+
+        CacheStatusResult result = await api.CheckCacheStatusAsync([new CachedAppInput { AppId = appId }], version: 2);
+
+        AppCacheStatus app = Assert.Single(result.Apps);
+        Assert.Equal(CacheOutcome.Unknown, app.Outcome);
+        Assert.Equal(reason, app.Reason);
     }
 
     // The catalog of CatalogHandler, whose BUNDLE lists no package.

@@ -77,6 +77,71 @@ namespace XboxPrefill.Test
         }
 
         [Fact]
+        public void EncryptDecrypt_BrokenKeyFileLongerThanAKey_IsCutToTheNewKey()
+        {
+            File.WriteAllText(KeyPath, new string('!', 200));
+
+            string encrypted = TokenStorageEncryption.Encrypt("hello-world");
+
+            Assert.Equal("hello-world", TokenStorageEncryption.Decrypt(encrypted));
+            Assert.Equal(32, Convert.FromBase64String(File.ReadAllText(KeyPath)).Length);
+        }
+
+        [Fact]
+        public async Task Encrypt_TwoSavesMeetABrokenKeyFile_EachSavedLoginDecrypts()
+        {
+            int saves = 0;
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                File.WriteAllText(KeyPath, "broken");
+                using var start = new Barrier(2);
+                string?[] saved = await Task.WhenAll(Enumerable.Range(0, 2).Select(login => Task.Factory.StartNew(() =>
+                {
+                    start.SignalAndWait();
+                    try { return TokenStorageEncryption.Encrypt("login-" + login); }
+                    // Each save can refuse the other the file; a refused save stores nothing.
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException) { return null; }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
+
+                for (int login = 0; login < saved.Length; login++)
+                {
+                    if (saved[login] is not string encrypted) { continue; }
+                    saves++;
+                    Assert.Equal("login-" + login, TokenStorageEncryption.Decrypt(encrypted));
+                }
+            }
+            Assert.NotEqual(0, saves);
+        }
+
+        // A process that deleted the file here could delete the key the other process is about to put in it.
+        [Fact]
+        public void Encrypt_BrokenKeyFileHeldByAnotherReader_IsNotDeleted()
+        {
+            File.WriteAllText(KeyPath, "broken");
+            using (new FileStream(KeyPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.Throws<InvalidOperationException>(() => TokenStorageEncryption.Encrypt("hello-world"));
+                Assert.Equal("broken", File.ReadAllText(KeyPath));
+            }
+
+            Assert.Equal("hello-world", TokenStorageEncryption.Decrypt(TokenStorageEncryption.Encrypt("hello-world")));
+        }
+
+        [Fact]
+        public void Encrypt_KeyFileRefusedPastEveryRead_ThrowsAndKeepsTheKey()
+        {
+            string encrypted = TokenStorageEncryption.Encrypt("hello-world");
+            string key = File.ReadAllText(KeyPath);
+            using (new FileStream(KeyPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Throws<IOException>(() => TokenStorageEncryption.Encrypt("another"));
+            }
+
+            Assert.Equal(key, File.ReadAllText(KeyPath));
+            Assert.Equal("hello-world", TokenStorageEncryption.Decrypt(encrypted));
+        }
+
+        [Fact]
         public void LoadFromFile_KeyFileRotated_ReturnsFreshManagerAndDeletesStaleAccountFile()
         {
             var encrypted = TokenStorageEncryption.Encrypt("{\"refreshToken\":\"abc123\"}");

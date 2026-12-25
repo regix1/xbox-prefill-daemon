@@ -51,6 +51,29 @@ public sealed class IncompleteXboxAnswerTests
         Assert.Equal(reason, ended.Operation.Reason);
     }
 
+    // The game's packages answer as given; the catalog answers with the two packages, or as given.
+    [Theory]
+    [InlineData(null, """{"PackageFound":true,"PackageFiles":[]}""", 1)]
+    [InlineData(null, """{"PackageFound":true,"PackageFiles":[{"FileName":"file.bin","FileSize":0,"RelativeUrl":"/files/2","CdnRootPaths":["https://assets1.xboxlive.com"]}]}""", 1)]
+    [InlineData(null, """{"PackageFound":true}""", 1)]
+    [InlineData(null, """{"PackageFound":true,"PackageFiles":[{"FileName":"file.phf"},{"FileName":"file.xsp"}]}""", 0)]
+    [InlineData(null, """{"PackageFound":false}""", 0)]
+    [InlineData("{}", """{"PackageFound":false}""", 1)]
+    [InlineData("null", """{"PackageFound":false}""", 1)]
+    [InlineData("""{"Products":[]}""", """{"PackageFound":false}""", 0)]
+    public async Task AGameWithoutAPathCountsAsFailedOnlyWhenXboxLeftSomethingOut(string? catalog, string packages, int failedApps)
+    {
+        const string Titles = """{"titles":[{"titleId":"1","pfn":"G1.Pfn","name":"Game G1","type":"Game","productId":"G1"}]}""";
+        using var clients = new HttpClientFactory(AnsiConsole.Console, SelectedAppsEstimateTests.CreateAccountManager(),
+            new AnswerHandler(Titles, packages, packages, catalog), new AnswerHandler(Titles, packages, packages, catalog));
+        using XboxPrefillApi api = ApiAuthAndTimeoutTests.CreateApi(clients, []);
+
+        CdnInfoResult paths = await api.GetCdnInfoAsync();
+
+        Assert.Empty(paths.Apps);
+        Assert.Equal(failedApps, paths.FailedApps);
+    }
+
     private static async Task<OperationPage> RunAsync(string titles, string secondPackage, Action<CommandRequest> select)
     {
         var protocol = new PrefillProtocol(AppConfig.MaxConcurrentRequests);
@@ -77,16 +100,19 @@ public sealed class IncompleteXboxAnswerTests
         }
     }
 
-    // The answers of CatalogHandler, except the account's games, the two packages of G1 and the second one's content.
-    private sealed class AnswerHandler(string titles, string secondPackage) : DelegatingHandler(new CatalogHandler(["G1"], 1024))
+    // The answers of CatalogHandler, except the account's games, the two packages of G1 and the second one's content. The
+    // first one's content and the catalog's answer can be given too.
+    private sealed class AnswerHandler(string titles, string secondPackage, string? firstPackage = null, string? catalog = null)
+        : DelegatingHandler(new CatalogHandler(["G1"], 1024))
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Uri uri = request.RequestUri!;
             string? json = uri.AbsolutePath.Contains("titlehistory", StringComparison.OrdinalIgnoreCase) ? titles
                 : uri.Query.Contains("bigIds=", StringComparison.Ordinal)
-                    ? """{"Products":[{"ProductId":"G1","DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"ContentId":"content-1"},{"ContentId":"content-2"}]}}}]}]}"""
+                    ? catalog ?? """{"Products":[{"ProductId":"G1","DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"ContentId":"content-1"},{"ContentId":"content-2"}]}}}]}]}"""
                 : uri.AbsolutePath.EndsWith("/content-2", StringComparison.Ordinal) ? secondPackage
+                : uri.AbsolutePath.EndsWith("/content-1", StringComparison.Ordinal) ? firstPackage
                 : null;
             return json == null
                 ? base.SendAsync(request, cancellationToken)

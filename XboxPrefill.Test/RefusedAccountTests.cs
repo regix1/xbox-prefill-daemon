@@ -1,9 +1,13 @@
 using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text.Json;
 using LancachePrefill.Common;
 using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Models.ApiResponses;
+using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;
 
@@ -11,6 +15,7 @@ namespace XboxPrefill.Test;
 /// Xbox can refuse the account itself, for example after a ban, while Microsoft still renews its saved sign-in. The
 /// daemon must then sign out and let the person sign in with another account.
 /// </summary>
+[Collection("XboxAccountFile")]
 public sealed class RefusedAccountTests
 {
     [Theory]
@@ -52,6 +57,110 @@ public sealed class RefusedAccountTests
         Assert.True(problems.Count == 0, string.Join("; ", problems));
         Assert.False(account.TokensAreExpired());
     }
+
+    // A client takes a message about the refused account that follows the new sign-in's first message as the end of
+    // that sign-in.
+    [Theory]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task ALogInDuringTheRefusalMessageStartsOnceTheMessageIsOut(string command)
+    {
+        // With no saved account the sign-in asks Microsoft for a device code. That request, and the one a sent login
+        // makes, goes to this listener, which closes it, so nothing leaves the machine.
+        string accountPath = AppConfig.AccountSettingsStorePath;
+        byte[]? originalAccount = File.Exists(accountPath) ? await File.ReadAllBytesAsync(accountPath) : null;
+        File.Delete(accountPath);
+        string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
+        Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        IWebProxy originalProxy = HttpClient.DefaultProxy;
+        HttpClient.DefaultProxy = new WebProxy($"http://127.0.0.1:{((IPEndPoint)proxy.LocalEndpoint).Port}");
+        try
+        {
+            using var logins = new AccountRefreshTests.LoginHandler();
+            logins.Release.TrySetResult();
+            using var xbox = new RefusedAccountHandler(logins, "user.auth.xboxlive.com");
+            var account = new XboxAccountManager(AnsiConsole.Console, new LoginCancelTests.PresentRecorder(), xbox, () => { });
+            XboxAccount saved = SelectedAppsEstimateTests.CreateAccountManager().Account;
+            saved.XboxLiveExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+            saved.UpdateExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+            typeof(XboxAccountManager).GetProperty(nameof(XboxAccountManager.Account))!.SetValue(account, saved);
+            using var clients = new HttpClientFactory(AnsiConsole.Console, account,
+                new CatalogHandler(["OWNED"], 1024), new CatalogHandler(["OWNED"], 1024));
+            using XboxPrefillApi api = ApiAuthAndTimeoutTests.CreateApi(clients, ["OWNED"]);
+            int port = CacheStatusTests.GetUnusedTcpPort();
+            await using var commands = new SocketCommandInterface(port, new PrefillProtocol(1, "1"), (_, _) => Task.CompletedTask);
+            SelectedAppsEstimateTests.SetField(commands, "_api", api);
+            var signInStart = new CacheStatusTests.LoginFailurePush.HeldLine("Starting: Initializing Xbox connection");
+            SelectedAppsEstimateTests.SetField(PrivateField(commands, "_progress"), "_logSink", new DaemonLogSink(signInStart.Write));
+            await commands.StartAsync();
+
+            var connections = (System.Collections.IDictionary)PrivateField(PrivateField(commands, "_socketServer"), "_clients");
+            using var heldClient = new TcpClient();
+            await heldClient.ConnectAsync(IPAddress.Loopback, port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => connections.Count == 1);
+            object connected = connections.Values.Cast<object>().Single();
+            var sendLock = (SemaphoreSlim)connected.GetType().GetProperty("SendLock")!.GetValue(connected)!;
+            using var otherClient = new TcpClient();
+            await otherClient.ConnectAsync(IPAddress.Loopback, port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => connections.Count == 2);
+
+            // Holding one client's send lock keeps the message going out after the other client has it. Released well
+            // inside the 4 s send deadline, which would close the held client.
+            await sendLock.WaitAsync();
+            bool held = true;
+            try
+            {
+                Task<CommandResponse> read = commands.HandleCommandAsync(
+                    new CommandRequest { Id = "read", Type = "get-owned-games" }, CancellationToken.None);
+                using (JsonDocument refusal = await CacheStatusTests.ReadFrameAsync(otherClient.GetStream()).WaitAsync(TimeSpan.FromSeconds(2)))
+                {
+                    Assert.Equal("auth-required", refusal.RootElement.GetProperty("data").GetProperty("state").GetString());
+                }
+
+                Task<CommandResponse> signIn = commands.HandleCommandAsync(
+                    command == "login" ? new CommandRequest { Id = "sign-in", Type = command } : DaemonCommandTests.EncryptedAutoLogin(),
+                    CancellationToken.None);
+                await Task.Delay(300);
+                bool startedEarly = signIn.IsCompleted || signInStart.Entered.Task.IsCompleted;
+                sendLock.Release();
+                held = false;
+
+                Assert.False(startedEarly, "The sign-in started before the message about the refused account reached every client.");
+                Assert.Equal("auth-lost", (await read.WaitAsync(TimeSpan.FromSeconds(5))).ErrorCode);
+                CommandResponse started = await signIn.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(started.Success, started.Error);
+                await signInStart.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                using JsonDocument heldFirst = await CacheStatusTests.ReadFrameAsync(heldClient.GetStream()).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("auth-required", heldFirst.RootElement.GetProperty("data").GetProperty("state").GetString());
+
+                signInStart.Gate.TrySetResult();
+                using TcpClient outgoing = await proxy.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                using var reader = new StreamReader(outgoing.GetStream());
+                Assert.Equal("CONNECT login.live.com:443 HTTP/1.1", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                if (held) { sendLock.Release(); }
+                signInStart.Gate.TrySetResult();
+                proxy.Stop();
+            }
+            await commands.HandleCommandAsync(new CommandRequest { Id = "cancel", Type = "cancel-login" }, CancellationToken.None);
+            await ((Task)PrivateField(commands, "_loginTask")).WaitAsync(TimeSpan.FromSeconds(10));
+            await commands.StopAsync();
+        }
+        finally
+        {
+            HttpClient.DefaultProxy = originalProxy;
+            Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
+            if (originalAccount != null) { await File.WriteAllBytesAsync(accountPath, originalAccount); }
+            else { File.Delete(accountPath); }
+        }
+    }
+
+    private static object PrivateField(object target, string name)
+        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
     // Refuses the saved account at one address, until a sign-in with a device code brings another account.
     private sealed class RefusedAccountHandler(HttpMessageHandler inner, string refusingHost) : DelegatingHandler(inner)
