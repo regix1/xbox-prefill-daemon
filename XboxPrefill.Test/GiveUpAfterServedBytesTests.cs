@@ -1,4 +1,3 @@
-using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Models;
 using XboxPrefill.Models.Exceptions;
@@ -19,9 +18,7 @@ namespace XboxPrefill.Test
         {
             using var cache = new DownloadAbandonsDeadCacheTests.StubCacheHandler(
                 requestsToFail: int.MaxValue, servedBeforeFailing: 6, neverServedHost: SecondHost);
-            using var download = new DownloadHandler(
-                new ApiConsoleAdapter(new DeadCacheLowConcurrencyTests.SilentLogin(), NullProgress.Instance),
-                NullProgress.Instance, cache, "10.0.0.1");
+            using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
             var first = DownloadAbandonsDeadCacheTests.BuildQueue(300);
             var second = DownloadAbandonsDeadCacheTests.BuildQueue(300);
             foreach (var slice in second) slice.UpstreamHost = SecondHost;
@@ -50,9 +47,7 @@ namespace XboxPrefill.Test
                 cache.Get($"filestreamingservice/files/file-{index}").Release
                     .TrySetException(new TimeoutException("No data within the idle window."));
             }
-            using var download = new DownloadHandler(
-                new ApiConsoleAdapter(new DeadCacheLowConcurrencyTests.SilentLogin(), NullProgress.Instance),
-                NullProgress.Instance, cache, "10.0.0.1");
+            using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
 
             var failure = await Record.ExceptionAsync(() => download.DownloadQueuedChunksAsync(
                 DownloadAbandonsDeadCacheTests.BuildQueue(slices), DownloadAbandonsDeadCacheTests.BuildManifest()));

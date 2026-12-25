@@ -96,6 +96,11 @@ namespace XboxPrefill.Test
             return queue;
         }
 
+        // The daemon's own console draws no live display, so a test shares no display with the others.
+        internal static DownloadHandler NewDownload(HttpMessageHandler cache) => new(
+            new ApiConsoleAdapter(new DeadCacheLowConcurrencyTests.SilentLogin(), NullProgress.Instance),
+            NullProgress.Instance, cache, LancacheAddress);
+
         /// <summary>
         /// Stands in for the lancache. Serves the first <c>servedBeforeFailing</c> requests, fails the next
         /// <c>requestsToFail</c> and serves the rest, so one instance covers a cache that is entirely down, one that

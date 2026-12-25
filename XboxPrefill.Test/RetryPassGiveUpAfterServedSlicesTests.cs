@@ -1,5 +1,4 @@
 using System.Net;
-using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Models.Exceptions;
 
@@ -18,10 +17,7 @@ namespace XboxPrefill.Test
         {
             const int served = 6;
             using var cache = new DownloadAbandonsDeadCacheTests.StubCacheHandler(requestsToFail: int.MaxValue, servedBeforeFailing: served);
-            // The daemon's own console, which draws no live display, so this test shares no display with the others.
-            using var download = new DownloadHandler(
-                new ApiConsoleAdapter(new DeadCacheLowConcurrencyTests.SilentLogin(), NullProgress.Instance),
-                NullProgress.Instance, cache, "10.0.0.1");
+            using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
 
             var failure = await Record.ExceptionAsync(() => download.DownloadQueuedChunksAsync(
                 DownloadAbandonsDeadCacheTests.BuildQueue(600), DownloadAbandonsDeadCacheTests.BuildManifest()));
@@ -41,9 +37,7 @@ namespace XboxPrefill.Test
         {
             const string secondHost = "assets2.xboxlive.com";
             using var cache = new StallsBodyOnHostHandler(secondHost);
-            using var download = new DownloadHandler(
-                new ApiConsoleAdapter(new DeadCacheLowConcurrencyTests.SilentLogin(), NullProgress.Instance),
-                NullProgress.Instance, cache, "10.0.0.1");
+            using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
             var queue = DownloadAbandonsDeadCacheTests.BuildQueue(600);
             foreach (var slice in queue.Skip(1))
             {

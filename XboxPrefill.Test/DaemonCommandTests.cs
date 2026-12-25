@@ -157,8 +157,7 @@ public sealed class DaemonCommandTests
         {
             DownloadHandler.ResponseHeadersTimeout = TimeSpan.FromMilliseconds(200);
             using var cache = new ServesFirstThenHangsHandler();
-            using var download = new DownloadHandler(new ApiConsoleAdapter(new SilentLogin(), NullProgress.Instance),
-                NullProgress.Instance, cache, "10.0.0.1");
+            using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
 
             var completed = await download.DownloadQueuedChunksAsync(BuildQueue().Take(4).ToList(), Manifest(), "GAME", "GAME");
 
@@ -207,8 +206,7 @@ public sealed class DaemonCommandTests
         {
             DownloadHandler.ResponseHeadersTimeout = TimeSpan.FromMilliseconds(200);
             using var cache = new ServesFirstThenHangsHandler();
-            using var download = new DownloadHandler(new ApiConsoleAdapter(new SilentLogin(), NullProgress.Instance),
-                NullProgress.Instance, cache, "10.0.0.1");
+            using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
             var queue = BuildQueue().Take(4).ToList();
             queue[2].UpstreamHost = otherHost;
             queue[3].UpstreamHost = otherHost;

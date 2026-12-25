@@ -1,5 +1,4 @@
 using System.Net;
-using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 
 namespace XboxPrefill.Test;
@@ -42,12 +41,10 @@ public sealed class ShortSliceAnswerTests
         Assert.Equal(1, cache.Requests);
     }
 
-    // One slice of 1024 bytes, through the daemon's own console, which draws no live display.
+    // One slice of 1024 bytes.
     private static async Task<bool> DownloadAsync(SliceHandler cache)
     {
-        using var download = new DownloadHandler(
-            new ApiConsoleAdapter(new DeadCacheLowConcurrencyTests.SilentLogin(), NullProgress.Instance),
-            NullProgress.Instance, cache, "10.0.0.1");
+        using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
         return await download.DownloadQueuedChunksAsync(
             DownloadAbandonsDeadCacheTests.BuildQueue(1), DownloadAbandonsDeadCacheTests.BuildManifest());
     }

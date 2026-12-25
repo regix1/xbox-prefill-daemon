@@ -1,5 +1,4 @@
 using System.Net;
-using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Models.Exceptions;
 
@@ -23,9 +22,7 @@ public sealed class AnsweredErrorsGiveUpTests
         foreach (var servedInLastPass in new[] { 0, ServedInFirstPass })
         {
             using var cache = new ServesThenNotFoundHandler(servedInLastPass);
-            using var download = new DownloadHandler(
-                new ApiConsoleAdapter(new DeadCacheLowConcurrencyTests.SilentLogin(), NullProgress.Instance),
-                NullProgress.Instance, cache, "10.0.0.1");
+            using DownloadHandler download = DownloadAbandonsDeadCacheTests.NewDownload(cache);
 
             var failure = await Record.ExceptionAsync(() => download.DownloadQueuedChunksAsync(
                 DownloadAbandonsDeadCacheTests.BuildQueue(600), DownloadAbandonsDeadCacheTests.BuildManifest()));
