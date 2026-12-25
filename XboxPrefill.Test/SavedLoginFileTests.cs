@@ -1,11 +1,19 @@
+using System.Net;
+using System.Reflection;
+using System.Text.Json;
+using LancachePrefill.Common;
+using Microsoft.AspNetCore.WebUtilities;
+using Spectre.Console;
 using XboxPrefill.Api;
+using XboxPrefill.Handlers;
+using XboxPrefill.Models.ApiResponses;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;
 
 /// <summary>
-/// The file with the saved login when its disk refuses a delete or left it full of zero bytes. Every test starts with an
-/// empty Config folder.
+/// The file with the saved login when its disk refuses a delete or a save, or left it full of zero bytes, and the login
+/// Microsoft renewed meanwhile. Every test starts with an empty Config folder.
 /// </summary>
 [Collection("XboxAccountFile")]
 public sealed class SavedLoginFileTests : IDisposable
@@ -41,5 +49,286 @@ public sealed class SavedLoginFileTests : IDisposable
         File.WriteAllBytes(AccountPath, new byte[64]);
 
         Assert.False(SavedLoginOutlivesRefusedReadsTests.Load().HasRefreshToken);
+    }
+
+    // The access runs out after the library was read, and the folder is refused only until the second game is asked for.
+    [Fact]
+    public async Task ARenewalThatCannotBeSavedFailsOnlyOneGameOfARunAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("game-renewed", "game-renewed-twice");
+        XboxAccountManager account = LoadRunOut("game-saved");
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox));
+        account.Account.XboxLiveExpiresAt = DateTime.UtcNow.AddHours(1);
+        bool refused = false;
+        void OpenOnce()
+        {
+            if (refused) { SavedLoginOutlivesRefusedReadsTests.OpenFolder(); }
+            refused = false;
+        }
+        using var games = new XboxWithGames(libraryRead: () =>
+        {
+            account.Account.XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1);
+            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+            refused = true;
+        }, secondGameAskedFor: OpenOnce);
+        using var clients = new HttpClientFactory(AnsiConsole.Console, account, games, games);
+        XboxManager session = TopFallbackCountTests.CreateSession(clients, Path.Combine(AppConfig.ConfigDir, "finished.json"));
+        var protocol = new PrefillProtocol(2, "2");
+        await using var commands = new SocketCommandInterface(0, protocol, (run, cancellationToken) => run.OperationId == "games"
+            ? session.DownloadMultipleAppsAsync(run, cancellationToken)
+            : Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken));
+        CommandRequest start = ConcurrentPrefillTests.Start("games", protocol);
+        start.Parameters!["appIds"] = "[\"G1\",\"G2\",\"G3\"]";
+        // Xbox names the version of a game only with its package, so these games still need the login.
+        start.Parameters["cachedApps"] = "[{\"appId\":\"G2\",\"revision\":\"revision-1\"},{\"appId\":\"G3\",\"revision\":\"revision-1\"}]";
+        OwnedOperationCoordinator owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface)
+            .GetField("_prefillOperation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(commands)!;
+        TextWriter originalOutput = Console.Out;
+        using var output = new StringWriter();
+        Console.SetOut(TextWriter.Synchronized(output));
+        try
+        {
+            CommandResponse works = await commands.HandleCommandAsync(ConcurrentPrefillTests.Start("works", protocol), CancellationToken.None);
+            Assert.True(works.Success, works.Error);
+            CommandResponse started = await commands.HandleCommandAsync(start, CancellationToken.None);
+            Assert.True(started.Success, started.Error);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => owner.GetActiveOperations().All(run => run.OperationId != "games"));
+        }
+        finally
+        {
+            Console.SetOut(originalOutput);
+            OpenOnce();
+        }
+
+        OperationPage ended = owner.GetOperation("games", 0, 100)!;
+        Assert.Equal(["failed", "already_cached", "already_cached"], ended.Items.Select(item => item.Result));
+        Assert.Contains(output.ToString().Split('\n'), line =>
+            line.Contains("Download error for Game G1", StringComparison.Ordinal)
+            && line.Contains(AppConfig.ConfigDir, StringComparison.Ordinal));
+        Assert.Equal(["content-G2 XBL3.0 x=test-uhs;test-token", "content-G3 XBL3.0 x=test-uhs;test-token"], games.PackagesAskedFor);
+        Assert.Equal(["game-saved"], xbox.SentTokens);
+        // The run says that a game failed, and not that the login is lost.
+        Assert.Equal("failed", ended.Operation.State);
+        Assert.Equal("download-failed", ended.Operation.Reason);
+        Assert.Contains(owner.GetActiveOperations(), run => run.OperationId == "works");
+        CommandResponse status = await commands.HandleCommandAsync(new CommandRequest { Id = "status", Type = "status" }, CancellationToken.None);
+        Assert.True(Assert.IsType<StatusData>(status.Data).IsLoggedIn, "the container is signed out");
+        Assert.Equal("game-renewed", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task ARenewalALogInCouldNotSaveSignsTheNextLogInInAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("login-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("login-saved"), xbox);
+
+        // Checked before the log in, which would otherwise send the used token to Microsoft itself.
+        Assert.Equal("login-renewed", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+        await using var commands = new SocketCommandInterface(0);
+        CommandResponse started = await commands.HandleCommandAsync(new CommandRequest { Id = "login", Type = "login" }, CancellationToken.None);
+        Assert.True(started.Success, started.Error);
+        // A log in that asks for a code waits until the code is entered, and does not end.
+        await ((Task)typeof(SocketCommandInterface).GetField("_loginTask", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(commands)!).WaitAsync(TimeSpan.FromSeconds(10));
+        CommandResponse status = await commands.HandleCommandAsync(new CommandRequest { Id = "status", Type = "status" }, CancellationToken.None);
+        Assert.True(Assert.IsType<StatusData>(status.Data).IsLoggedIn, "the next log in did not sign in");
+        Assert.Equal(["login-saved"], xbox.SentTokens);
+    }
+
+    [Fact]
+    public async Task ALogOutForgetsARenewalThatCouldNotBeSavedAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("logout-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("logout-saved"), xbox);
+        await using var commands = new SocketCommandInterface(0);
+
+        CommandResponse loggedOut = await commands.HandleCommandAsync(new CommandRequest { Id = "logout", Type = "logout" }, CancellationToken.None);
+
+        Assert.True(loggedOut.Success, loggedOut.Error);
+        Assert.False(SavedLoginOutlivesRefusedReadsTests.Load().HasRefreshToken);
+    }
+
+    [Fact]
+    public async Task TwoRenewalsThatCouldNotBeSavedLeaveTheNewestLoginAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("twice-renewed", "twice-renewed-again");
+        await FailToSaveTheRenewalAsync(LoadRunOut("twice-saved"), xbox);
+        await FailToSaveTheRenewalAsync(SavedLoginOutlivesRefusedReadsTests.Load(), xbox);
+
+        Assert.Equal("twice-renewed-again", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+        Assert.Equal(["twice-saved", "twice-renewed"], xbox.SentTokens);
+    }
+
+    // Xbox refuses the account of the second renewal, so that login is saved before the question for a code.
+    [Fact]
+    public async Task ARefusedAccountWhoseRenewalsCouldNotBeSavedKeepsTheNewestLoginAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("banned-renewed", "banned-renewed-again");
+        await FailToSaveTheRenewalAsync(LoadRunOut("banned-saved"), xbox);
+        xbox.RefusesTheAccount = true;
+        await FailToSaveTheRenewalAsync(SavedLoginOutlivesRefusedReadsTests.Load(), xbox);
+
+        Assert.Equal("banned-renewed-again", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task RefusedTokensOfAnUnsavedRenewalAreNotUsedAgainAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("refused-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("refused-saved"), xbox);
+        XboxAccountManager session = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.False(session.TokensAreExpired());
+
+        Exception? failure;
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            failure = Record.Exception(session.ExpireTokens);
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        Assert.IsAssignableFrom<IOException>(failure);
+        XboxAccountManager next = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.Equal("refused-renewed", next.Account?.RefreshToken);
+        Assert.True(next.TokensAreExpired());
+    }
+
+    [Fact]
+    public async Task ALoginSavedAfterAnUnsavedRenewalCountsAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("replaced-renewed", "replacing-login");
+        await FailToSaveTheRenewalAsync(LoadRunOut("replaced-saved"), xbox);
+        XboxAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
+        SelectedAppsEstimateTests.SetField(other, "_client", new HttpClient(xbox));
+        await other.ImportAndLoginAsync("handed-over", "");
+
+        Assert.Equal("replacing-login", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task ALateUnsavedRenewalDoesNotReplaceTheLoginOfAnotherAccountAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("other-account", "late-renewed", "other-account-renewed");
+        XboxAccountManager first = LoadRunOut("late-saved");
+        XboxAccountManager second = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.Equal("late-saved", second.Account?.RefreshToken);
+        XboxAccountManager third = SavedLoginOutlivesRefusedReadsTests.Load();
+        SelectedAppsEstimateTests.SetField(third, "_client", new HttpClient(xbox));
+        await third.ImportAndLoginAsync("handed-over-late", "");
+
+        await FailToSaveTheRenewalAsync(first, xbox);
+        XboxAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.Equal("other-account", other.Account?.RefreshToken);
+
+        await FailToSaveTheRenewalAsync(other, xbox);
+        Assert.Equal("other-account-renewed", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+        Assert.Equal(["handed-over-late", "late-saved", "other-account"], xbox.SentTokens);
+    }
+
+    // A saved login whose Xbox tokens have run out.
+    private static XboxAccountManager LoadRunOut(string refreshToken)
+    {
+        XboxAccount account = SelectedAppsEstimateTests.CreateAccountManager().Account;
+        account.RefreshToken = refreshToken;
+        account.XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1);
+        File.WriteAllText(AccountPath, JsonSerializer.Serialize(account, SerializationContext.Default.XboxAccount));
+        return SavedLoginOutlivesRefusedReadsTests.Load();
+    }
+
+    // One log in whose answer cannot be saved. Its session then ends as Shutdown ends it.
+    private static async Task FailToSaveTheRenewalAsync(XboxAccountManager account, RenewingXbox xbox)
+    {
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox));
+        account.Account.XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1);
+
+        Exception? failure;
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            failure = await Record.ExceptionAsync(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        Assert.IsAssignableFrom<IOException>(failure);
+        account.ClearAccount();
+    }
+
+    /// <summary>
+    /// Xbox with a library of three games. Records each package that was asked for, with the authorization of the request.
+    /// </summary>
+    private sealed class XboxWithGames(Action libraryRead, Action secondGameAskedFor)
+        : DelegatingHandler(new CatalogHandler(["G1", "G2", "G3"], 1024))
+    {
+        public List<string> PackagesAskedFor { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Uri address = request.RequestUri!;
+            if (address.AbsolutePath.Contains("titlehistory", StringComparison.Ordinal))
+            {
+                libraryRead();
+            }
+            else if (address.Query.Contains("bigIds=G2&", StringComparison.Ordinal))
+            {
+                secondGameAskedFor();
+            }
+            else if (!address.Query.Contains("bigIds=", StringComparison.Ordinal))
+            {
+                PackagesAskedFor.Add($"{address.Segments[^1]} {request.Headers.GetValues("Authorization").Single()}");
+            }
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Microsoft and Xbox. Microsoft answers each sign-in request with the next of the given refresh tokens, and the
+    /// refresh token of each request is recorded.
+    /// </summary>
+    private sealed class RenewingXbox(params string[] refreshTokens) : DelegatingHandler(new AccountRefreshTests.LoginHandler())
+    {
+        public bool RefusesTheAccount { get; set; }
+
+        public List<string> SentTokens { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.Host == "user.auth.xboxlive.com" && RefusesTheAccount)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("{\"XErr\":2148916227}") };
+            }
+            if (request.RequestUri.Host != "login.live.com")
+            {
+                return await base.SendAsync(request, cancellationToken);
+            }
+
+            string form = await request.Content!.ReadAsStringAsync(cancellationToken);
+            SentTokens.Add(QueryHelpers.ParseQuery(form).GetValueOrDefault("refresh_token").ToString());
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"{{\"access_token\":\"test-access\",\"refresh_token\":\"{refreshTokens[SentTokens.Count - 1]}\"}}")
+            };
+        }
     }
 }

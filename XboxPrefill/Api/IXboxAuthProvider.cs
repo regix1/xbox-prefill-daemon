@@ -15,8 +15,9 @@ public interface IXboxAuthProvider
     /// </summary>
     /// <param name="userCode">The short code the user types at the verification URL.</param>
     /// <param name="verificationUri">The URL the user opens, e.g. https://www.microsoft.com/link.</param>
+    /// <param name="reasonCode"><c>account-refused</c> when Xbox refused the saved account before this question, else null.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default);
+    Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Cancels any pending login challenge.

@@ -42,7 +42,7 @@ public sealed class AccountRefreshTests
 
     private sealed class SilentLogin : IXboxAuthProvider
     {
-        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default) => throw new InvalidOperationException();
+        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default) => throw new InvalidOperationException();
         public void CancelPendingRequest() { }
     }
 

@@ -8,6 +8,7 @@ namespace XboxPrefill.Handlers
         private readonly string _path;
         private readonly Action<string, string> _replace;
         private readonly Action? _prepared;
+        private bool _damageLogged;
 
         public AppInfoHandler(IAnsiConsole ansiConsole)
             : this(AppConfig.SuccessfullyDownloadedAppsPath, (source, target) => File.Move(source, target, true))
@@ -68,11 +69,29 @@ namespace XboxPrefill.Handlers
             }
         }
 
+        // Only a missing file means that nothing was downloaded. Any other error of the read is thrown, because an empty
+        // list would be saved over the one that could not be read.
         private Dictionary<string, HashSet<string>> Read()
         {
-            if (!File.Exists(_path)) return new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-            var downloaded = JsonSerializer.Deserialize(File.ReadAllText(_path), SerializationContext.Default.DictionaryStringHashSetString)
-                ?? throw new JsonException("The downloaded Xbox app list is empty.");
+            var downloaded = new Dictionary<string, HashSet<string>>();
+            try
+            {
+                downloaded = JsonSerializer.Deserialize(File.ReadAllText(_path), SerializationContext.Default.DictionaryStringHashSetString)
+                    ?? throw new JsonException("The downloaded Xbox app list is empty.");
+            }
+            catch (Exception missing) when (missing is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // Empty, without a log line: a new container has no list.
+            }
+            catch (JsonException damage)
+            {
+                // Every game reads the file again until a finished one writes a good list.
+                if (!_damageLogged)
+                {
+                    FileLogger.LogExceptionNoStackTrace($"The list of downloaded games is damaged and counts as empty: {_path.EscapeMarkup()}", damage);
+                }
+                _damageLogged = true;
+            }
             return new Dictionary<string, HashSet<string>>(downloaded, StringComparer.OrdinalIgnoreCase);
         }
     }

@@ -16,7 +16,7 @@ namespace XboxPrefill.Smoke;
 /// </summary>
 internal sealed class ConsoleXboxAuthProvider : IXboxAuthProvider
 {
-    public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
+    public Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default)
     {
         Console.WriteLine();
         Console.WriteLine($"SMOKE-DEVICE-CODE: {userCode}");

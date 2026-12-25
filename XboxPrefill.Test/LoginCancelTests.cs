@@ -168,6 +168,42 @@ public sealed class LoginCancelTests
     }
 
     [Fact]
+    public async Task ACancelWhileMicrosoftAnswersTheRenewalKeepsTheNewRefreshToken()
+    {
+        using var http = new AccountRefreshTests.LoginHandler();
+        using var cancellation = new CancellationTokenSource();
+        string? stored = null;
+        XboxAccountManager account = SavedAccount(http, new PresentRecorder(), token => stored = token);
+
+        Task login = account.LoginAsync(cancellationToken: cancellation.Token);
+        await http.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+        http.Release.TrySetResult();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => login.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("test-refresh", stored);
+        Assert.Equal("test-refresh", account.Account.RefreshToken);
+    }
+
+    [Fact]
+    public async Task ACanceledRenewalWithoutAnAnswerEndsWithinFiveSecondsAndFreesTheAccount()
+    {
+        using var http = new AccountRefreshTests.LoginHandler();
+        using var cancellation = new CancellationTokenSource();
+        string? stored = null;
+        XboxAccountManager account = SavedAccount(http, new PresentRecorder(), token => stored = token);
+
+        Task login = account.LoginAsync(cancellationToken: cancellation.Token);
+        await http.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+
+        // Five seconds, and a slow machine on top. cancel-login answers only after ClearAccount gets the account lock.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => login.WaitAsync(TimeSpan.FromSeconds(7)));
+        await Task.Run(account.ClearAccount).WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Null(stored);
+    }
+
+    [Fact]
     public async Task ACancelOfTheCodeAfterARefusedAccountKeepsTheRenewedRefreshToken()
     {
         using var http = new RefusingXboxHandler(new HttpResponseMessage(HttpStatusCode.BadRequest)
@@ -261,7 +297,7 @@ public sealed class LoginCancelTests
     {
         public TaskCompletionSource Presented { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
+        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default)
         {
             Presented.TrySetResult();
             return Task.CompletedTask;

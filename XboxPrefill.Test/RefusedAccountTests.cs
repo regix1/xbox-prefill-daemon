@@ -58,6 +58,49 @@ public sealed class RefusedAccountTests
         Assert.False(account.TokensAreExpired());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheQuestionAfterARefusedAccountNamesTheRefusal(bool hasSavedLogin)
+    {
+        string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
+        Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
+        using var logins = new AccountRefreshTests.LoginHandler();
+        logins.Release.TrySetResult();
+        using var xbox = new RefusedAccountHandler(logins, "user.auth.xboxlive.com");
+        int port = CacheStatusTests.GetUnusedTcpPort();
+        await using var commands = new SocketCommandInterface(port);
+        try
+        {
+            await commands.StartAsync();
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => ((System.Collections.IDictionary)PrivateField(
+                PrivateField(commands, "_socketServer"), "_clients")).Count == 1);
+            var account = new XboxAccountManager(AnsiConsole.Console, (IXboxAuthProvider)PrivateField(commands, "_authProvider"), xbox, () => { });
+            if (hasSavedLogin)
+            {
+                XboxAccount saved = SelectedAppsEstimateTests.CreateAccountManager().Account;
+                saved.XboxLiveExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+                typeof(XboxAccountManager).GetProperty(nameof(XboxAccountManager.Account))!.SetValue(account, saved);
+            }
+
+            await account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+            using JsonDocument frame = await CacheStatusTests.ReadFrameAsync(client.GetStream()).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("credential-challenge", frame.RootElement.GetProperty("type").GetString());
+            JsonElement question = frame.RootElement.GetProperty("data");
+            Assert.Equal("TESTCODE", question.GetProperty("userCode").GetString());
+            Assert.True(question.TryGetProperty("reasonCode", out JsonElement reason) == hasSavedLogin, question.GetRawText());
+            if (hasSavedLogin) { Assert.Equal("account-refused", reason.GetString()); }
+        }
+        finally
+        {
+            await commands.StopAsync();
+            Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
+        }
+    }
+
     // A client takes a message about the refused account that follows the new sign-in's first message as the end of
     // that sign-in.
     [Theory]

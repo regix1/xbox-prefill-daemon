@@ -47,7 +47,7 @@ namespace XboxPrefill.Test
 
         internal sealed class NeverCalledAuthProvider : IXboxAuthProvider
         {
-            public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
+            public Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default)
                 => throw new InvalidOperationException("Should not be called: account on disk has unexpired tokens.");
 
             public void CancelPendingRequest() { }

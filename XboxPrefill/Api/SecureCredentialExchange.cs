@@ -50,7 +50,7 @@ public sealed class SecureCredentialExchange : IDisposable
         Array.Copy(parameters.Q.Y!, 0, _serverPublicKey, 33, 32);
     }
 
-    public static CredentialChallenge CreateChallenge(string credentialType, string? authUrl = null, string? userCode = null)
+    public static CredentialChallenge CreateChallenge(string credentialType, string? authUrl = null, string? userCode = null, string? reasonCode = null)
     {
         lock (_lock)
         {
@@ -65,6 +65,7 @@ public sealed class SecureCredentialExchange : IDisposable
                 CredentialType = credentialType,
                 AuthUrl = authUrl,
                 UserCode = userCode,
+                ReasonCode = reasonCode,
                 ServerPublicKey = Convert.ToBase64String(exchange._serverPublicKey!),
                 ExpiresAt = exchange._expiresAt,
                 CreatedAt = DateTime.UtcNow
@@ -198,6 +199,8 @@ public class CredentialChallenge
     public string? AuthUrl { get; init; }
     /// <summary>The short device-code the user enters at the verification URL (device-code flow).</summary>
     public string? UserCode { get; init; }
+    /// <summary>Why the client is asked, when the saved account was refused. Left out in every other case.</summary>
+    public string? ReasonCode { get; init; }
     public string ServerPublicKey { get; init; } = string.Empty;
     public DateTime CreatedAt { get; init; }
     public DateTime ExpiresAt { get; init; }

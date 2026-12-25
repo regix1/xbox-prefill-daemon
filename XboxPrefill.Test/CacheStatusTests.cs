@@ -325,6 +325,38 @@ public sealed class CacheStatusTests
         Assert.Null(result.Message);
     }
 
+    // Without a revision the container's own list decides. A folder in its place refuses the read.
+    [Fact]
+    public async Task ARefusedListCostsTheGamesItWasReadFor()
+    {
+        var log = new SelectedAppsEstimateTests.WarningLog();
+        using var fixture = new CacheFixture(new CacheStatusClock(StartTime), cacheOwnedApp: true, log);
+        var request = new List<CachedAppInput> { new() { AppId = "OWNED" }, new() { AppId = "REFUSED" }, new() { AppId = "owned-too" } };
+        fixture.Records.MarkDownloadAsSuccessful(new AppInfo { AppId = "owned-too", BuildVersion = "revision-1" });
+        fixture.Records.MarkDownloadAsSuccessful(new AppInfo { AppId = "REFUSED", BuildVersion = "revision-1" });
+        fixture.Http.Asked = uri =>
+        {
+            if (uri.Query.Contains("bigIds=REFUSED", StringComparison.Ordinal)) { fixture.RefuseTheList(); }
+            if (uri.Query.Contains("bigIds=owned-too", StringComparison.Ordinal)) { fixture.OpenTheList(); }
+        };
+
+        CacheStatusResult oneRefused = await fixture.Api.CheckCacheStatusAsync(request, expiresAtUtc: StartTime.AddMinutes(1), version: 2);
+
+        Assert.Equal([CacheOutcome.Current, CacheOutcome.Unknown, CacheOutcome.Current], oneRefused.Apps.Select(app => app.Outcome!.Value));
+        Assert.Equal([null, CacheReason.InspectionFailed, null], oneRefused.Apps.Select(app => app.Reason));
+        Assert.Contains("success.json", Assert.Single(log.Warnings), StringComparison.Ordinal);
+
+        log.Warnings.Clear();
+        fixture.Http.Asked = null;
+        fixture.RefuseTheList();
+
+        CacheStatusResult allRefused = await fixture.Api.CheckCacheStatusAsync(request, expiresAtUtc: StartTime.AddMinutes(1), version: 2);
+
+        Assert.Equal(3, allRefused.Apps.Count);
+        Assert.All(allRefused.Apps, app => Assert.Equal((CacheOutcome.Unknown, CacheReason.InspectionFailed), (app.Outcome, app.Reason)));
+        Assert.Single(log.Warnings);
+    }
+
     [Fact]
     public void MultiSliceExpansionObservesCancellation()
     {
@@ -515,17 +547,18 @@ public sealed class CacheStatusTests
     {
         private readonly DirectoryInfo _directory;
         private readonly HttpClientFactory _clients;
+        private readonly string _successPath;
 
-        public CacheFixture(CacheStatusClock clock, bool cacheOwnedApp = false)
+        public CacheFixture(CacheStatusClock clock, bool cacheOwnedApp = false, IPrefillProgress? progress = null)
         {
             _directory = Directory.CreateTempSubdirectory("xbox-cache-status-");
-            var successPath = Path.Combine(_directory.FullName, "success.json");
-            var cacheRecords = new AppInfoHandler(
-                successPath,
+            _successPath = Path.Combine(_directory.FullName, "success.json");
+            Records = new AppInfoHandler(
+                _successPath,
                 (source, target) => File.Move(source, target, true));
             if (cacheOwnedApp)
             {
-                cacheRecords.MarkDownloadAsSuccessful(new AppInfo
+                Records.MarkDownloadAsSuccessful(new AppInfo
                 {
                     AppId = "OWNED",
                     BuildVersion = "revision-1"
@@ -544,15 +577,28 @@ public sealed class CacheStatusTests
             var manager = (XboxManager)RuntimeHelpers.GetUninitializedObject(typeof(XboxManager));
             SetField(manager, "_xboxApi", xboxApi);
             SetField(manager, "_manifestHandler", manifest);
-            SetField(manager, "_appInfoHandler", cacheRecords);
+            SetField(manager, "_appInfoHandler", Records);
 
-            Api = new XboxPrefillApi(new SilentLogin(), clock: clock);
+            Api = new XboxPrefillApi(new SilentLogin(), progress, clock: clock);
             SetField(Api, "_xboxManager", manager);
             SetField(Api, "_isInitialized", true);
         }
 
         public XboxPrefillApi Api { get; }
         public CacheHttpState Http { get; }
+        public AppInfoHandler Records { get; }
+
+        public void RefuseTheList()
+        {
+            File.Move(_successPath, _successPath + ".aside");
+            Directory.CreateDirectory(_successPath);
+        }
+
+        public void OpenTheList()
+        {
+            Directory.Delete(_successPath);
+            File.Move(_successPath + ".aside", _successPath);
+        }
 
         public void Dispose()
         {
@@ -602,6 +648,7 @@ public sealed class CacheStatusTests
         public TaskCompletionSource HeldCanceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Active => Volatile.Read(ref _active);
         public int Requests => Volatile.Read(ref _requests);
+        public Action<Uri>? Asked { get; set; }
 
         public async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -609,6 +656,7 @@ public sealed class CacheStatusTests
         {
             Interlocked.Increment(ref _requests);
             var uri = request.RequestUri!;
+            Asked?.Invoke(uri);
             if (uri.Query.Contains("bigIds=HELD", StringComparison.Ordinal))
             {
                 Interlocked.Increment(ref _active);
@@ -688,6 +736,7 @@ public sealed class CacheStatusTests
         public Task PresentDeviceCodeAsync(
             string userCode,
             string verificationUri,
+            string? reasonCode,
             CancellationToken cancellationToken = default)
             => Task.CompletedTask;
 

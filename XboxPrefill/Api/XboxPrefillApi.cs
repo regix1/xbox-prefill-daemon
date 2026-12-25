@@ -306,6 +306,7 @@ public sealed class XboxPrefillApi : IDisposable
             var apps = new List<AppStatus>();
             long totalDownloadSize = 0;
             var packageRequests = new PackageRequestCount();
+            bool listRefused = false;
 
             foreach (var appId in selectedAppIds)
             {
@@ -339,8 +340,25 @@ public sealed class XboxPrefillApi : IDisposable
 
                 // A manager request carries the list the run decides from, empty included; only a request from an
                 // older manager has no list, and then the container's own markers decide, as before.
-                var isUpToDate = CachedAppInput.IsUpToDateForStatus(cachedApps, appId, game.BuildVersion,
-                    _xboxManager.IsAppUpToDate(game) == true);
+                bool isMarkedUpToDate = false;
+                if (cachedApps == null)
+                {
+                    try
+                    {
+                        isMarkedUpToDate = _xboxManager.IsAppUpToDate(game) == true;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Without its marker nobody knows whether this game still has to be downloaded, so it has no size.
+                        manifest = null;
+                        if (!listRefused)
+                        {
+                            _progress.OnLog(LogLevel.Warning, $"Failed to read the list of downloaded games: {ex.Message}");
+                        }
+                        listRefused = true;
+                    }
+                }
+                bool isUpToDate = CachedAppInput.IsUpToDateForStatus(cachedApps, appId, game.BuildVersion, isMarkedUpToDate);
                 long? downloadSize = null;
 
                 if (manifest != null && !isUpToDate)
@@ -537,7 +555,8 @@ public sealed class XboxPrefillApi : IDisposable
 
         var gamesByAppId = allGames.ToDictionary(g => g.AppId, g => g, StringComparer.OrdinalIgnoreCase);
         var packageRequests = new PackageRequestCount();
-        var nextAppIndex = 0;
+        bool listRefused = false;
+        int nextAppIndex = 0;
         for (; nextAppIndex < requestedApps.Count; nextAppIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -630,7 +649,31 @@ public sealed class XboxPrefillApi : IDisposable
             if (string.IsNullOrWhiteSpace(cachedApp.Revision))
             {
                 game.BuildVersion = currentRevision;
-                isUpToDate = _xboxManager.IsAppUpToDate(game);
+                try
+                {
+                    isUpToDate = _xboxManager.IsAppUpToDate(game);
+                }
+                catch (Exception ex)
+                {
+                    if (!listRefused)
+                    {
+                        _progress.OnLog(LogLevel.Warning, $"Failed to read the list of downloaded games: {ex.Message}");
+                    }
+                    listRefused = true;
+                    if (v2)
+                    {
+                        apps.Add(new AppCacheStatus
+                        {
+                            AppId = cachedApp.AppId,
+                            Name = game.Title,
+                            IsUpToDate = false,
+                            Outcome = CacheOutcome.Unknown,
+                            Reason = CacheReason.InspectionFailed
+                        });
+                    }
+
+                    continue;
+                }
             }
             else
             {

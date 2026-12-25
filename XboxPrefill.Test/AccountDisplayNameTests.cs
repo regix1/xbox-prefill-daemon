@@ -245,6 +245,7 @@ public sealed class AccountDisplayNameTests
         public Task PresentDeviceCodeAsync(
             string userCode,
             string verificationUri,
+            string? reasonCode,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public void CancelPendingRequest() { }

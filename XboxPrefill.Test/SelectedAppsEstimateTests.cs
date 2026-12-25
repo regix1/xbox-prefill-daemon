@@ -82,18 +82,72 @@ public sealed class SelectedAppsEstimateTests : IDisposable
         Assert.Equal(2 * PackageSize, status.TotalDownloadSize);
     }
 
-    private static HttpClientFactory CreateClients()
-        => new(AnsiConsole.Console, CreateAccountManager(),
-            new CatalogHandler(new[] { "OWNED" }, PackageSize), new CatalogHandler(new[] { "OWNED" }, PackageSize));
+    // A folder in the file's place refuses the read. The list can be read again once the second game is looked up.
+    [Fact]
+    public async Task ARefusedReadOfTheContainersListCostsThatOneGame()
+    {
+        string path = Path.Combine(_directory.FullName, "success.json");
+        var records = new AppInfoHandler(path, (source, target) => File.Move(source, target, true));
+        records.MarkDownloadAsSuccessful(new AppInfo { AppId = "NEVER", BuildVersion = "revision-1" });
+        File.Move(path, path + ".aside");
+        Directory.CreateDirectory(path);
+        using HttpClientFactory clients = CreateClients(request =>
+        {
+            if (request.RequestUri!.Query.Contains("bigIds=NEVER", StringComparison.Ordinal) && Directory.Exists(path))
+            {
+                Directory.Delete(path);
+                File.Move(path + ".aside", path);
+            }
+            return null;
+        });
+        XboxPrefillApi api = CreateApi(clients, records);
 
-    private static XboxPrefillApi CreateApi(HttpClientFactory clients, AppInfoHandler records)
+        SelectedAppsStatus status = await api.GetSelectedAppsStatusAsync(null);
+
+        AppStatus refused = Assert.Single(status.Apps, app => app.AppId == "OWNED");
+        Assert.Equal("size-failed", refused.UnavailableReasonCode);
+        Assert.False(refused.IsUpToDate);
+        Assert.Equal(0, refused.DownloadSize);
+        Assert.True(Assert.Single(status.Apps, app => app.AppId == "NEVER").IsUpToDate);
+        Assert.Equal(0, status.TotalDownloadSize);
+    }
+
+    [Fact]
+    public async Task ARefusedListIsNamedOnceForAnAnswerAndNotReadWithTheManagersList()
+    {
+        string path = Path.Combine(_directory.FullName, "success.json");
+        Directory.CreateDirectory(path);
+        var log = new WarningLog();
+        using HttpClientFactory clients = CreateClients();
+        XboxPrefillApi api = CreateApi(clients, new AppInfoHandler(path, (source, target) => File.Move(source, target, true)), log);
+
+        SelectedAppsStatus fromTheManager = await api.GetSelectedAppsStatusAsync([]);
+
+        Assert.All(fromTheManager.Apps, app => Assert.Null(app.UnavailableReasonCode));
+        Assert.Equal(2 * PackageSize, fromTheManager.TotalDownloadSize);
+        Assert.Empty(log.Warnings);
+
+        SelectedAppsStatus fromTheContainer = await api.GetSelectedAppsStatusAsync(null);
+
+        Assert.Equal(["size-failed", "size-failed"], fromTheContainer.Apps.Select(app => app.UnavailableReasonCode));
+        Assert.Contains(path, Assert.Single(log.Warnings), StringComparison.Ordinal);
+    }
+
+    private static HttpClientFactory CreateClients(Func<HttpRequestMessage, HttpResponseMessage?>? overrideResponse = null)
+    {
+        HttpMessageHandler Catalog() => new ApiAuthAndTimeoutTests.CatalogOverrideHandler(
+            new CatalogHandler(new[] { "OWNED" }, PackageSize), overrideResponse ?? (_ => null));
+        return new HttpClientFactory(AnsiConsole.Console, CreateAccountManager(), Catalog(), Catalog());
+    }
+
+    private static XboxPrefillApi CreateApi(HttpClientFactory clients, AppInfoHandler records, IPrefillProgress? progress = null)
     {
         var xboxApi = new XboxApi(AnsiConsole.Console, clients);
         var manager = (XboxManager)RuntimeHelpers.GetUninitializedObject(typeof(XboxManager));
         SetField(manager, "_xboxApi", xboxApi);
         SetField(manager, "_manifestHandler", new ManifestHandler(AnsiConsole.Console, xboxApi));
         SetField(manager, "_appInfoHandler", records);
-        var api = new XboxPrefillApi(new SilentLogin());
+        var api = new XboxPrefillApi(new SilentLogin(), progress);
         SetField(api, "_xboxManager", manager);
         SetField(api, "_isInitialized", true);
         SetField(api, "_selectedAppsCache", new List<string> { "OWNED", "NEVER" });
@@ -132,9 +186,28 @@ public sealed class SelectedAppsEstimateTests : IDisposable
         return manager;
     }
 
+    /// <summary>Keeps the warnings of an answer.</summary>
+    internal sealed class WarningLog : IPrefillProgress
+    {
+        public List<string> Warnings { get; } = new();
+
+        public void OnLog(LogLevel level, string message)
+        {
+            if (level == LogLevel.Warning) { Warnings.Add(message); }
+        }
+
+        public void OnOperationStarted(string operationName) { }
+        public void OnOperationCompleted(string operationName, TimeSpan elapsed) { }
+        public void OnAppStarted(AppDownloadInfo app) { }
+        public void OnDownloadProgress(DownloadProgressInfo progress) { }
+        public void OnAppCompleted(AppDownloadInfo app, AppDownloadResult result) { }
+        public void OnPrefillCompleted(PrefillSummary summary) { }
+        public void OnError(string message, Exception? exception = null) { }
+    }
+
     private sealed class SilentLogin : IXboxAuthProvider
     {
-        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
+        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default)
             => throw new InvalidOperationException("No sign-in was expected.");
 
         public void CancelPendingRequest() { }

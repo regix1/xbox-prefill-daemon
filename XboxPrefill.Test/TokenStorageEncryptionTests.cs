@@ -178,7 +178,7 @@ namespace XboxPrefill.Test
 
         private sealed class NullXboxAuthProvider : IXboxAuthProvider
         {
-            public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
+            public Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default)
                 => Task.CompletedTask;
 
             public void CancelPendingRequest()

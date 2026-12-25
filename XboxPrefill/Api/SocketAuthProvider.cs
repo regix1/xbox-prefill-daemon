@@ -31,9 +31,9 @@ public sealed class SocketAuthProvider : IXboxAuthProvider, IDisposable
     /// <summary>
     /// Broadcasts the device-code challenge (user_code + verification URL) to all connected clients.
     /// </summary>
-    public async Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
+    public async Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default)
     {
-        var challenge = SecureCredentialExchange.CreateChallenge("device-code", verificationUri, userCode);
+        CredentialChallenge challenge = SecureCredentialExchange.CreateChallenge("device-code", verificationUri, userCode, reasonCode);
 
         _progress.OnLog(LogLevel.Info, $"Sign in at {verificationUri} and enter code: {userCode}");
 

@@ -129,7 +129,7 @@ public sealed class RetryProgressTotalTests
 
     private sealed class SilentLogin : IXboxAuthProvider
     {
-        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, CancellationToken cancellationToken = default)
+        public Task PresentDeviceCodeAsync(string userCode, string verificationUri, string? reasonCode, CancellationToken cancellationToken = default)
             => throw new InvalidOperationException("No sign-in was expected.");
 
         public void CancelPendingRequest() { }

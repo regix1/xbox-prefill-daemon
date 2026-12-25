@@ -146,6 +146,7 @@ public sealed class XboxApiCancellationTests
         public Task PresentDeviceCodeAsync(
             string userCode,
             string verificationUri,
+            string? reasonCode,
             CancellationToken cancellationToken = default)
             => Task.CompletedTask;
 

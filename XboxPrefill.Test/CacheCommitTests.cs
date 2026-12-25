@@ -5,6 +5,7 @@ using LancachePrefill.Common;
 
 namespace XboxPrefill.Test;
 
+[Collection("ProcessEnvironment")]
 public sealed class CacheCommitTests
 {
     [Theory]
@@ -208,5 +209,62 @@ public sealed class CacheCommitTests
             File.Delete(path);
             Directory.Delete(directory);
         }
+    }
+
+    [Theory]
+    [InlineData("{\"existing\":[\"1\"")]
+    [InlineData("null")]
+    [InlineData("")]
+    public void ADamagedListIsEmptyNamedOnceAndReplacedByAGoodOne(string content)
+    {
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("xbox-damaged-list-");
+        string? previousLogFile = FileLogger.LogFilePath;
+        string logFile = Path.Combine(directory.FullName, "app.log");
+        FileLogger.LogFilePath = logFile;
+        try
+        {
+            string path = Path.Combine(directory.FullName, "success.json");
+            File.WriteAllText(path, content);
+            var app = new AppInfo { AppId = "existing", BuildVersion = "1" };
+            var handler = new AppInfoHandler(path, (source, target) => File.Move(source, target, true));
+
+            Assert.Null(handler.AppIsUpToDate(app));
+            handler.MarkDownloadAsSuccessful(app);
+
+            Assert.Equal(2, File.ReadAllText(logFile).Split(path).Length);
+            Assert.True(new AppInfoHandler(path, (source, target) => File.Move(source, target, true)).AppIsUpToDate(app));
+            Assert.Equal(["app.log", "success.json"], directory.GetFiles().Select(file => file.Name).Order());
+        }
+        finally
+        {
+            FileLogger.LogFilePath = previousLogFile;
+            directory.Delete(true);
+        }
+    }
+
+    // A folder in the file's place refuses the read on every system, and File.Exists says that no file is there.
+    [Fact]
+    public void AListThatMayNotBeReadFailsWithTheReasonAndAMissingOneIsEmpty()
+    {
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("xbox-refused-list-");
+        try
+        {
+            string path = Path.Combine(directory.FullName, "success.json");
+            Directory.CreateDirectory(path);
+            int replaced = 0;
+            AppInfoHandler Open(string file) => new(file, (_, _) => replaced++);
+            var app = new AppInfo { AppId = "existing", BuildVersion = "1" };
+
+            Exception read = Assert.ThrowsAny<Exception>(() => { Open(path).AppIsUpToDate(app); });
+            Exception write = Assert.ThrowsAny<Exception>(() => Open(path).MarkDownloadAsSuccessful(app));
+
+            Assert.Contains(path, read.Message, StringComparison.Ordinal);
+            Assert.Contains(path, write.Message, StringComparison.Ordinal);
+            Assert.Equal(0, replaced);
+            Assert.Empty(directory.GetFiles());
+            Assert.Null(Open(Path.Combine(directory.FullName, "missing.json")).AppIsUpToDate(app));
+            Assert.Null(Open(Path.Combine(directory.FullName, "missing", "success.json")).AppIsUpToDate(app));
+        }
+        finally { directory.Delete(true); }
     }
 }
