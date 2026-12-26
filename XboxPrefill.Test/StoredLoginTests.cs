@@ -1,6 +1,8 @@
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using XboxPrefill.Api;
+using XboxPrefill.Handlers;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;
@@ -47,6 +49,28 @@ public sealed class StoredLoginTests : IDisposable
         File.WriteAllBytes(AccountPath, whole[..^1]);
         await SavedLoginOutlivesRefusedReadsTests.SignInAsync(SavedLoginOutlivesRefusedReadsTests.Load());
         Assert.Equal("test-refresh", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    // A save writes a file beside the login file and then moves it there. The lock stands for a save under way.
+    [Fact]
+    public async Task ALogOutDeletesNoLoginFileDuringASaveAsync()
+    {
+        SavedLoginOutlivesRefusedReadsTests.SaveLogin();
+        object storeLock = typeof(XboxAccountManager)
+            .GetField("StoreLock", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        await using var commands = new SocketCommandInterface(0);
+        Task<CommandResponse> answer;
+        bool deletedDuringTheSave;
+        lock (storeLock)
+        {
+            answer = Task.Run(() => commands.HandleCommandAsync(new CommandRequest { Id = "logout", Type = "logout" }, CancellationToken.None));
+            deletedDuringTheSave = SpinWait.SpinUntil(() => !File.Exists(AccountPath), TimeSpan.FromSeconds(1));
+        }
+        CommandResponse loggedOut = await answer.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(deletedDuringTheSave, "the log out deleted the login file while a sign-in was saving its login");
+        Assert.True(loggedOut.Success, loggedOut.Error);
+        Assert.False(File.Exists(AccountPath));
     }
 
     [Fact]

@@ -19,12 +19,20 @@ namespace XboxPrefill.Handlers
         private XblRequestSigner _signer;
         private readonly SemaphoreSlim _loginLock = new SemaphoreSlim(1, 1);
 
-        // Covers the login file and the field below together, for every account manager of the process.
-        private static readonly object StoreLock = new();
+        // Covers the login file and the fields below together, for every account manager of the process. Always the last
+        // lock taken: sign-ins save while they hold their own locks, so waiting for another lock under it could hang.
+        internal static readonly object StoreLock = new();
 
         // A renewed login whose save failed, as the text for the file. The refresh token still in the file is spent, so
         // the next account manager that finds that token there continues with this login.
         private static (string FileRefreshToken, string RefreshToken, string Json)? _unsavedRenewal;
+
+        // Account managers and log outs are numbered in the order they come. A login is saved only while neither a log
+        // out nor the login of a newer account manager came after it. A cancel changes none of these numbers.
+        private static long _lastSignIn;
+        private static long _lastSaved;
+        private static long _lastLogOut;
+        private readonly long _signIn = Interlocked.Increment(ref _lastSignIn);
 
         public XboxAccount Account { get; private set; }
 
@@ -769,7 +777,8 @@ namespace XboxPrefill.Handlers
                     {
                         ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
                         manager.Account = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.XboxAccount);
-                        manager.Save();
+                        // Not a new login, so it does not count as one that was saved.
+                        if (manager.Account != null) WriteStore(JsonSerializer.Serialize(manager.Account, SerializationContext.Default.XboxAccount));
                     }
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
@@ -813,6 +822,7 @@ namespace XboxPrefill.Handlers
             string json = JsonSerializer.Serialize(Account, SerializationContext.Default.XboxAccount);
             lock (StoreLock)
             {
+                if (_signIn < _lastLogOut || _signIn < _lastSaved) throw new XboxLoginException("Account changed during authentication.");
                 try
                 {
                     WriteStore(json);
@@ -827,8 +837,22 @@ namespace XboxPrefill.Handlers
                     throw;
                 }
                 _unsavedRenewal = null;
+                _lastSaved = _signIn;
             }
         }
+
+        /// <summary>
+        /// Ends every sign-in that began until now: none of them can save its login any more, and a renewed login whose
+        /// save failed leaves the memory. The caller holds <see cref="StoreLock"/> from the delete of the file to this.
+        /// </summary>
+        internal static void ForgetSignIns()
+        {
+            _lastLogOut = Interlocked.Increment(ref _lastSignIn);
+            _unsavedRenewal = null;
+        }
+
+        /// <summary>True when a login was saved after the last log out. Read under <see cref="StoreLock"/>.</summary>
+        internal static bool SavedSinceLogOut => _lastSaved > _lastLogOut;
 
         private static void WriteStore(string json)
         {

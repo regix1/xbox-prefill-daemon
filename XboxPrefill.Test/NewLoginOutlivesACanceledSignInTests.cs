@@ -57,20 +57,8 @@ public sealed class NewLoginOutlivesACanceledSignInTests : IDisposable
             await SendAsync(commands, new CommandRequest { Id = "clear", Type = "logout" });
             await EndCanceledSignInAsync(CanceledSignInEnds.BeforeTheNewSignIn);
 
-            // The daemon writes this line after it built the account manager and before the first request, so the new
-            // sign-in gets a Microsoft of its own there and never uses the network.
             using var microsoft = new AccountRefreshTests.LoginHandler();
-            CacheStatusTests.LoginFailurePush.HeldLine renewal =
-                CancelLoginKeepsAccountStoreTests.HoldLoginStart(commands, "Refreshing Xbox access token");
-            await SendAsync(commands, DaemonCommandTests.EncryptedAutoLogin());
-            await renewal.Entered.Task.WaitAsync(_limit);
-            var newSignIn = (Task)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_loginTask");
-            object api = SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_api");
-            object manager = SavedLoginOutlivesRefusedReadsTests.PrivateField(api, "_xboxManager");
-            object account = SavedLoginOutlivesRefusedReadsTests.PrivateField(manager, "_accountManager");
-            SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(microsoft));
-            renewal.Gate.TrySetResult();
-            await microsoft.Entered.Task.WaitAsync(_limit);
+            Task newSignIn = await LateLoginSaveTests.StartRenewalAsync(commands, DaemonCommandTests.EncryptedAutoLogin(), microsoft);
             await EndCanceledSignInAsync(CanceledSignInEnds.DuringTheNewSignIn);
             microsoft.Release.TrySetResult();
             await newSignIn.WaitAsync(_limit);

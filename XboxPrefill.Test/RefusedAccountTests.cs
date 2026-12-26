@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Text.Json;
 using LancachePrefill.Common;
 using Spectre.Console;
@@ -75,9 +74,9 @@ public sealed class RefusedAccountTests
             await commands.StartAsync();
             using var client = new TcpClient();
             await client.ConnectAsync(IPAddress.Loopback, port);
-            await ConcurrentPrefillTests.WaitUntilAsync(() => ((System.Collections.IDictionary)PrivateField(
-                PrivateField(commands, "_socketServer"), "_clients")).Count == 1);
-            var account = new XboxAccountManager(AnsiConsole.Console, (IXboxAuthProvider)PrivateField(commands, "_authProvider"), xbox, () => { });
+            await ConcurrentPrefillTests.WaitUntilAsync(() => ((System.Collections.IDictionary)SavedLoginOutlivesRefusedReadsTests.PrivateField(
+                SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_socketServer"), "_clients")).Count == 1);
+            var account = new XboxAccountManager(AnsiConsole.Console, (IXboxAuthProvider)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_authProvider"), xbox, () => { });
             if (hasSavedLogin)
             {
                 XboxAccount saved = SelectedAppsEstimateTests.CreateAccountManager().Account;
@@ -136,10 +135,10 @@ public sealed class RefusedAccountTests
             await using var commands = new SocketCommandInterface(port, new PrefillProtocol(1, "1"), (_, _) => Task.CompletedTask);
             SelectedAppsEstimateTests.SetField(commands, "_api", api);
             var signInStart = new CacheStatusTests.LoginFailurePush.HeldLine("Starting: Initializing Xbox connection");
-            SelectedAppsEstimateTests.SetField(PrivateField(commands, "_progress"), "_logSink", new DaemonLogSink(signInStart.Write));
+            SelectedAppsEstimateTests.SetField(SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_progress"), "_logSink", new DaemonLogSink(signInStart.Write));
             await commands.StartAsync();
 
-            var connections = (System.Collections.IDictionary)PrivateField(PrivateField(commands, "_socketServer"), "_clients");
+            var connections = (System.Collections.IDictionary)SavedLoginOutlivesRefusedReadsTests.PrivateField(SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_socketServer"), "_clients");
             using var heldClient = new TcpClient();
             await heldClient.ConnectAsync(IPAddress.Loopback, port);
             await ConcurrentPrefillTests.WaitUntilAsync(() => connections.Count == 1);
@@ -190,7 +189,7 @@ public sealed class RefusedAccountTests
                 proxy.Stop();
             }
             await commands.HandleCommandAsync(new CommandRequest { Id = "cancel", Type = "cancel-login" }, CancellationToken.None);
-            await ((Task)PrivateField(commands, "_loginTask")).WaitAsync(TimeSpan.FromSeconds(10));
+            await ((Task)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_loginTask")).WaitAsync(TimeSpan.FromSeconds(10));
             await commands.StopAsync();
         }
         finally
@@ -201,9 +200,6 @@ public sealed class RefusedAccountTests
             else { File.Delete(accountPath); }
         }
     }
-
-    private static object PrivateField(object target, string name)
-        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
     // Refuses the saved account at one address, until a sign-in with a device code brings another account.
     private sealed class RefusedAccountHandler(HttpMessageHandler inner, string refusingHost) : DelegatingHandler(inner)

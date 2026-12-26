@@ -7,6 +7,7 @@ using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Models.ApiResponses;
+using XboxPrefill.Models.Exceptions;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;
@@ -235,7 +236,8 @@ public sealed class SavedLoginFileTests : IDisposable
         SelectedAppsEstimateTests.SetField(third, "_client", new HttpClient(xbox));
         await third.ImportAndLoginAsync("handed-over-late", "");
 
-        await FailToSaveTheRenewalAsync(first, xbox);
+        SelectedAppsEstimateTests.SetField(first, "_client", new HttpClient(xbox));
+        await Assert.ThrowsAsync<XboxLoginException>(() => first.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
         XboxAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
         Assert.Equal("other-account", other.Account?.RefreshToken);
 
@@ -244,8 +246,45 @@ public sealed class SavedLoginFileTests : IDisposable
         Assert.Equal(["handed-over-late", "late-saved", "other-account"], xbox.SentTokens);
     }
 
+    // Every save of an account manager that was made before the log out. A whole log out waits for these saves, so they
+    // run after it here.
+    [Theory]
+    [InlineData("renewal")]
+    [InlineData("renewal of a refused account")]
+    [InlineData("canceled renewal")]
+    [InlineData("login of the app")]
+    [InlineData("player name")]
+    public async Task NoLateSaveBringsALoginBackAfterALogOutAsync(string save)
+    {
+        using var xbox = new RenewingXbox("late-renewed", "late-code") { RefusesTheAccount = save == "renewal of a refused account" };
+        using var held = new AccountRefreshTests.LoginHandler();
+        using var cancellation = new CancellationTokenSource();
+        XboxAccountManager account = LoadRunOut("late-saved");
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(save == "canceled renewal" ? held : xbox));
+        if (save == "player name")
+        {
+            account.Account.XboxLiveExpiresAt = DateTime.UtcNow.AddHours(1);
+            account.Account.DisplayName = null;
+        }
+        await using var commands = new SocketCommandInterface(0);
+        CommandResponse loggedOut = await commands.HandleCommandAsync(new CommandRequest { Id = "logout", Type = "logout" }, CancellationToken.None);
+        Assert.True(loggedOut.Success, loggedOut.Error);
+
+        Task late = save == "login of the app" ? account.ImportAndLoginAsync("handed-over", "") : account.LoginAsync(cancellationToken: cancellation.Token);
+        if (save == "canceled renewal")
+        {
+            await held.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            cancellation.Cancel();
+            held.Release.TrySetResult();
+        }
+        Exception? refusal = await Record.ExceptionAsync(() => late.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.False(File.Exists(AccountPath), $"the {save} saved its login after the log out");
+        Assert.IsType<XboxLoginException>(refusal);
+    }
+
     // A saved login whose Xbox tokens have run out.
-    private static XboxAccountManager LoadRunOut(string refreshToken)
+    internal static XboxAccountManager LoadRunOut(string refreshToken)
     {
         XboxAccount account = SelectedAppsEstimateTests.CreateAccountManager().Account;
         account.RefreshToken = refreshToken;
@@ -255,7 +294,7 @@ public sealed class SavedLoginFileTests : IDisposable
     }
 
     // One log in whose answer cannot be saved. Its session then ends as Shutdown ends it.
-    private static async Task FailToSaveTheRenewalAsync(XboxAccountManager account, RenewingXbox xbox)
+    internal static async Task FailToSaveTheRenewalAsync(XboxAccountManager account, RenewingXbox xbox)
     {
         SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox));
         account.Account.XboxLiveExpiresAt = DateTime.UtcNow.AddHours(-1);
@@ -306,7 +345,7 @@ public sealed class SavedLoginFileTests : IDisposable
     /// Microsoft and Xbox. Microsoft answers each sign-in request with the next of the given refresh tokens, and the
     /// refresh token of each request is recorded.
     /// </summary>
-    private sealed class RenewingXbox(params string[] refreshTokens) : DelegatingHandler(new AccountRefreshTests.LoginHandler())
+    internal sealed class RenewingXbox(params string[] refreshTokens) : DelegatingHandler(new AccountRefreshTests.LoginHandler())
     {
         public bool RefusesTheAccount { get; set; }
 
