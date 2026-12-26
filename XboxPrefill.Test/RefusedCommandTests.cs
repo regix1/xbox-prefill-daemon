@@ -3,7 +3,6 @@ using LancachePrefill.Common;
 using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
-using XboxPrefill.Models.ApiResponses;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;

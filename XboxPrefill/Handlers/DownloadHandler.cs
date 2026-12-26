@@ -1,7 +1,5 @@
 #nullable enable annotations
 
-using System.Threading;
-
 namespace XboxPrefill.Handlers
 {
     public sealed class DownloadHandler : IDisposable

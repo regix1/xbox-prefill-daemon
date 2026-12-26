@@ -1,9 +1,5 @@
 #nullable enable annotations
 
-using XboxPrefill.Api;
-using XboxPrefill.Settings;
-using Spectre.Console;
-
 namespace XboxPrefill
 {
     public static class Program

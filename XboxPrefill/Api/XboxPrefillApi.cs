@@ -1,10 +1,5 @@
 #nullable enable
 
-using XboxPrefill.Handlers;
-using XboxPrefill.Models;
-using XboxPrefill.Models.Exceptions;
-using XboxPrefill.Settings;
-
 namespace XboxPrefill.Api;
 
 /// <summary>

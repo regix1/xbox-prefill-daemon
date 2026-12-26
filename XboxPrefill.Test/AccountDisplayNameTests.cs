@@ -1,5 +1,4 @@
 using System.Net;
-using System.Reflection;
 using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;

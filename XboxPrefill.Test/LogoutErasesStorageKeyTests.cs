@@ -1,12 +1,7 @@
-using System;
-using System.IO;
 using System.Reflection;
-using System.Threading;
-using System.Threading.Tasks;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Settings;
-using Xunit;
 
 namespace XboxPrefill.Test
 {

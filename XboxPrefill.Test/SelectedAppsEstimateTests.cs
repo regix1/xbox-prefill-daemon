@@ -89,14 +89,12 @@ public sealed class SelectedAppsEstimateTests : IDisposable
         string path = Path.Combine(_directory.FullName, "success.json");
         var records = new AppInfoHandler(path, (source, target) => File.Move(source, target, true));
         records.MarkDownloadAsSuccessful(new AppInfo { AppId = "NEVER", BuildVersion = "revision-1" });
-        File.Move(path, path + ".aside");
-        Directory.CreateDirectory(path);
+        CacheStatusTests.RefuseTheList(path);
         using HttpClientFactory clients = CreateClients(request =>
         {
             if (request.RequestUri!.Query.Contains("bigIds=NEVER", StringComparison.Ordinal) && Directory.Exists(path))
             {
-                Directory.Delete(path);
-                File.Move(path + ".aside", path);
+                CacheStatusTests.OpenTheList(path);
             }
             return null;
         });
@@ -186,23 +184,18 @@ public sealed class SelectedAppsEstimateTests : IDisposable
         return manager;
     }
 
-    /// <summary>Keeps the warnings of an answer.</summary>
-    internal sealed class WarningLog : IPrefillProgress
+    /// <summary>
+    /// Keeps the warnings of an answer. The interface is named again, or a call through it would reach the base class's
+    /// empty method.
+    /// </summary>
+    internal sealed class WarningLog : NullProgress, IPrefillProgress
     {
         public List<string> Warnings { get; } = new();
 
-        public void OnLog(LogLevel level, string message)
+        public new void OnLog(LogLevel level, string message)
         {
             if (level == LogLevel.Warning) { Warnings.Add(message); }
         }
-
-        public void OnOperationStarted(string operationName) { }
-        public void OnOperationCompleted(string operationName, TimeSpan elapsed) { }
-        public void OnAppStarted(AppDownloadInfo app) { }
-        public void OnDownloadProgress(DownloadProgressInfo progress) { }
-        public void OnAppCompleted(AppDownloadInfo app, AppDownloadResult result) { }
-        public void OnPrefillCompleted(PrefillSummary summary) { }
-        public void OnError(string message, Exception? exception = null) { }
     }
 
     private sealed class SilentLogin : IXboxAuthProvider

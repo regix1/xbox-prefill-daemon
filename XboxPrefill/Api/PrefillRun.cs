@@ -1,7 +1,5 @@
 #nullable enable
 
-using LancachePrefill.Common;
-
 namespace XboxPrefill.Api;
 
 public sealed class PrefillRun : IPrefillProgress

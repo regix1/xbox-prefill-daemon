@@ -1,5 +1,3 @@
-using Xunit;
-
 namespace XboxPrefill.Test
 {
     /// <summary>

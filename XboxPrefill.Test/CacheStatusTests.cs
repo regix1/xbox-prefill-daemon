@@ -543,6 +543,19 @@ public sealed class CacheStatusTests
             .SetValue(target, value);
     }
 
+    /// <summary>Puts a folder in the place of the container's list of finished games, so every read of the list fails.</summary>
+    internal static void RefuseTheList(string path)
+    {
+        File.Move(path, path + ".aside");
+        Directory.CreateDirectory(path);
+    }
+
+    internal static void OpenTheList(string path)
+    {
+        Directory.Delete(path);
+        File.Move(path + ".aside", path);
+    }
+
     private sealed class CacheFixture : IDisposable
     {
         private readonly DirectoryInfo _directory;
@@ -588,17 +601,9 @@ public sealed class CacheStatusTests
         public CacheHttpState Http { get; }
         public AppInfoHandler Records { get; }
 
-        public void RefuseTheList()
-        {
-            File.Move(_successPath, _successPath + ".aside");
-            Directory.CreateDirectory(_successPath);
-        }
+        public void RefuseTheList() => CacheStatusTests.RefuseTheList(_successPath);
 
-        public void OpenTheList()
-        {
-            Directory.Delete(_successPath);
-            File.Move(_successPath + ".aside", _successPath);
-        }
+        public void OpenTheList() => CacheStatusTests.OpenTheList(_successPath);
 
         public void Dispose()
         {
@@ -1296,7 +1301,8 @@ public sealed class CacheStatusTests
         }
 
         // Blocks the first log line until the gate opens; later lines pass.
-        private sealed class HeldLog : IPrefillProgress
+        // The interface is named again, or a call through it would reach the base class's empty method.
+        private sealed class HeldLog : NullProgress, IPrefillProgress
         {
             private int _calls;
 
@@ -1304,20 +1310,12 @@ public sealed class CacheStatusTests
 
             public TaskCompletionSource Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            public void OnLog(LogLevel level, string message)
+            public new void OnLog(LogLevel level, string message)
             {
                 if (Interlocked.Exchange(ref _calls, 1) != 0) return;
                 Entered.TrySetResult();
                 Gate.Task.Wait(TimeSpan.FromSeconds(5));
             }
-
-            public void OnOperationStarted(string operationName) { }
-            public void OnOperationCompleted(string operationName, TimeSpan elapsed) { }
-            public void OnAppStarted(AppDownloadInfo app) { }
-            public void OnDownloadProgress(DownloadProgressInfo progress) { }
-            public void OnAppCompleted(AppDownloadInfo app, AppDownloadResult result) { }
-            public void OnPrefillCompleted(PrefillSummary summary) { }
-            public void OnError(string message, Exception? exception = null) { }
         }
 
         // Blocks the first written line that contains the text until the gate opens; other lines pass.

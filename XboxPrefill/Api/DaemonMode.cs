@@ -1,4 +1,3 @@
-using Spectre.Console;
 #nullable enable
 
 namespace XboxPrefill.Api;

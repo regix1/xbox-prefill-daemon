@@ -1,8 +1,6 @@
 #nullable enable
 
 using System.Globalization;
-using System.Text.Json;
-using System.Threading;
 
 namespace XboxPrefill.Api;
 
@@ -29,6 +27,9 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     private Task? _loginTask;
     private volatile bool _isLoggedIn;
     private volatile bool _isLoggingIn;
+    // Why the last sign-in failed, until the next one starts. Written under _loginLock before _isLoggingIn changes, so a
+    // status that says no sign-in runs also has the reason.
+    private string? _signInFailure;
     private bool _disposed;
 
     // Bumped by logout (and cancel-login) so a login task that is still unwinding (or already
@@ -339,6 +340,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             loginGeneration = Interlocked.Increment(ref _loginGeneration);
             if (_api != null) CleanupApiInstance();
             _progress.OnLog(LogLevel.Info, "Starting secure login process via socket...");
+            _signInFailure = null;
             _isLoggingIn = true;
 
             _loginCts?.Dispose();
@@ -392,6 +394,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             catch (Exception ex)
             {
                 _progress.OnLog(LogLevel.Error, $"Login failed: {ex.Message}");
+                string? signInFailure = ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null;
                 var failurePush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 lock (_loginLock)
                 {
@@ -403,9 +406,10 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                     // Marks this sign-in over, so a new one may start during the push and own the cleanup.
                     Interlocked.Exchange(ref _failedLoginGeneration, loginGeneration);
                     _failurePush = failurePush.Task;
+                    _signInFailure = signInFailure;
                 }
                 await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed",
-                    reasonCode: ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
+                    reasonCode: signInFailure);
                 failurePush.SetResult();
                 lock (_loginLock)
                 {
@@ -744,6 +748,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             loginGeneration = Interlocked.Increment(ref _loginGeneration);
             if (_api != null) CleanupApiInstance();
             _progress.OnLog(LogLevel.Info, "Starting non-interactive auto-login from imported credentials...");
+            _signInFailure = null;
             _isLoggingIn = true;
 
             _loginCts?.Dispose();
@@ -796,6 +801,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             catch (Exception ex)
             {
                 _progress.OnLog(LogLevel.Error, $"Auto-login failed: {ex.Message}");
+                string? signInFailure = ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null;
                 var failurePush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 lock (_loginLock)
                 {
@@ -807,9 +813,10 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                     // Marks this sign-in over, so a new one may start during the push and own the cleanup.
                     Interlocked.Exchange(ref _failedLoginGeneration, loginGeneration);
                     _failurePush = failurePush.Task;
+                    _signInFailure = signInFailure;
                 }
                 await BroadcastStatusAsync("awaiting-login", $"Auto-login failed: {ex.Message}", errorCode: "login-failed",
-                    reasonCode: ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
+                    reasonCode: signInFailure);
                 failurePush.SetResult();
                 lock (_loginLock)
                 {
@@ -850,6 +857,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 // Read before IsLoggedIn: a login that succeeds sets _isLoggedIn before it clears _isLoggingIn, so a
                 // reply never says neither while a login is succeeding.
                 IsLoggingIn = _isLoggingIn,
+                SignInFailure = _signInFailure,
                 IsLoggedIn = _isLoggedIn,
                 IsInitialized = _api?.IsInitialized ?? false,
                 IsPrefilling = _prefillOperation.IsRunning,

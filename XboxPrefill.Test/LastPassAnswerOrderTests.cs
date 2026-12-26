@@ -3,7 +3,6 @@ using System.Net;
 using LancachePrefill.Common;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
-using XboxPrefill.Models;
 using XboxPrefill.Models.Exceptions;
 
 namespace XboxPrefill.Test;

@@ -1,7 +1,6 @@
 using System.Net;
 using System.Reflection;
 using System.Text;
-using LancachePrefill.Common;
 using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;

@@ -158,6 +158,12 @@ public class StatusData
     public bool IsPrefilling { get; init; }
 
     /// <summary>
+    /// Why the last sign-in failed, for a client that missed the pushed reason: the same value as
+    /// <see cref="AuthStateData.ReasonCode"/>. Null once the next sign-in starts.
+    /// </summary>
+    public string? SignInFailure { get; init; }
+
+    /// <summary>
     /// UTC ISO-8601 expiry of the real login bound (the MSA refresh token, ~90d sliding): the time the refresh
     /// token was issued or last rotated, plus <see cref="Settings.AppConfig.RefreshTokenValidityDays"/>.
     /// Null when not logged in, or when the stored account has no issue time (a file written by an older daemon).
