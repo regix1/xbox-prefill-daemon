@@ -1331,7 +1331,8 @@ public sealed class CacheStatusTests
             {
                 if (!line.Contains(text, StringComparison.Ordinal) || Interlocked.Exchange(ref _held, 1) != 0) return;
                 Entered.TrySetResult();
-                Gate.Task.Wait(TimeSpan.FromSeconds(5));
+                // Longer than the 8 seconds a log out waits for a sign-in.
+                Gate.Task.Wait(TimeSpan.FromSeconds(20));
             }
         }
     }

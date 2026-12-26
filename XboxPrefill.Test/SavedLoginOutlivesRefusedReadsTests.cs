@@ -172,7 +172,7 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         }
     }
 
-    private static object PrivateField(object target, string name)
+    internal static object PrivateField(object target, string name)
         => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
     // The new sign-in ends while the path is still refused, or after it can be read again.

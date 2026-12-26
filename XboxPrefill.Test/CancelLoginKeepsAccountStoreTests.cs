@@ -140,11 +140,11 @@ public sealed class CancelLoginKeepsAccountStoreTests : IDisposable
             "Canceling an Xbox login deleted the saved account store or missed a later logout: " + string.Join("; ", failures));
     }
 
-    private static CacheStatusTests.LoginFailurePush.HeldLine HoldLoginStart(SocketCommandInterface commands)
+    internal static CacheStatusTests.LoginFailurePush.HeldLine HoldLoginStart(
+        SocketCommandInterface commands, string line = "Starting: Initializing Xbox connection")
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
-        CacheStatusTests.LoginFailurePush.HeldLine held = new CacheStatusTests.LoginFailurePush.HeldLine(
-            "Starting: Initializing Xbox connection");
+        CacheStatusTests.LoginFailurePush.HeldLine held = new CacheStatusTests.LoginFailurePush.HeldLine(line);
         object progress = typeof(SocketCommandInterface).GetField("_progress", flags)!.GetValue(commands)!;
         progress.GetType().GetField("_logSink", flags)!.SetValue(progress, new DaemonLogSink(held.Write));
         return held;
