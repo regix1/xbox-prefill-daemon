@@ -83,11 +83,8 @@ namespace XboxPrefill.Handlers
                 if (Account == null) return;
                 Account.XboxLiveToken = null;
                 Account.UpdateToken = null;
-                lock (StoreLock)
-                {
-                    // When this save fails too, a login kept from an earlier failed save must also lose these tokens.
-                    Save(_unsavedRenewal?.RefreshToken == Account.RefreshToken ? Account.RefreshToken : null);
-                }
+                // Keep this expired copy in memory if the write fails so the next load does not reuse the file's tokens.
+                Save(Account.RefreshToken);
             }
             finally { _loginLock.Release(); }
         }
@@ -808,8 +805,8 @@ namespace XboxPrefill.Handlers
         }
 
         /// <param name="sentRefreshToken">
-        /// The refresh token this login was renewed with, which the file still holds when the save fails. Null for a login
-        /// that is no renewal: only a renewed login is kept for the next account manager.
+        /// The refresh token the file still holds when the save fails (the token that was renewed, or the refused token
+        /// being marked expired). Null for a sign-in that must not stay in memory after a failed save.
         /// </param>
         private void Save(string? sentRefreshToken = null)
         {

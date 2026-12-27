@@ -52,6 +52,48 @@ public sealed class SavedLoginFileTests : IDisposable
         Assert.False(SavedLoginOutlivesRefusedReadsTests.Load().HasRefreshToken);
     }
 
+    [Theory]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task ALogOutClearsTheSignInFailureInStatusAsync(string command)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        SavedLoginOutlivesRefusedReadsTests.SaveLogin();
+        await using var commands = new SocketCommandInterface(0);
+        CommandRequest signIn = command == "login"
+            ? new CommandRequest { Id = "sign-in", Type = command }
+            : DaemonCommandTests.EncryptedAutoLogin();
+
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            CommandResponse started = await commands.HandleCommandAsync(signIn, CancellationToken.None);
+            Assert.True(started.Success, started.Error);
+            DateTime limit = DateTime.UtcNow.AddSeconds(10);
+            StatusData failed;
+            while ((failed = Assert.IsType<StatusData>(
+                (await commands.HandleCommandAsync(new CommandRequest { Id = "status", Type = "status" }, CancellationToken.None)).Data)).IsLoggingIn)
+            {
+                Assert.True(DateTime.UtcNow < limit, "the sign-in did not end");
+                await Task.Delay(10);
+            }
+            Assert.Equal("login-file-unreadable", failed.SignInFailure);
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        CommandResponse loggedOut = await commands.HandleCommandAsync(
+            new CommandRequest { Id = "logout", Type = "logout" }, CancellationToken.None);
+        Assert.True(loggedOut.Success, loggedOut.Error);
+
+        StatusData after = Assert.IsType<StatusData>(
+            (await commands.HandleCommandAsync(new CommandRequest { Id = "status-after", Type = "status" }, CancellationToken.None)).Data);
+        Assert.Null(after.SignInFailure);
+    }
+
     // The access runs out after the library was read, and the folder is refused only until the second game is asked for.
     [Fact]
     public async Task ARenewalThatCannotBeSavedFailsOnlyOneGameOfARunAsync()

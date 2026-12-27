@@ -96,6 +96,62 @@ public sealed class RejectedTokensLoginTests : IDisposable
             "Log in succeeded with the package token Xbox Live had just rejected, so the next prefill fails auth-lost again.");
     }
 
+    [Fact]
+    public void ExpireTokensDuringRefusedWriteStillMarksReloadedTokensExpired()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        const string refreshToken = "expired-on-refused-disk-refresh";
+        using XblRequestSigner signer = XblRequestSigner.CreateNew();
+        var saved = new XboxAccount
+        {
+            RefreshToken = refreshToken,
+            RefreshTokenIssuedUtc = DateTime.UtcNow,
+            DisplayName = "saved-gamertag",
+            Xuid = "saved-xuid",
+            DeviceKeyPkcs8 = signer.ExportPkcs8Base64(),
+            XboxLiveToken = "rejected-titlehub-token",
+            XboxLiveUhs = "saved-uhs",
+            XboxLiveExpiresAt = DateTime.UtcNow.AddHours(12),
+            UpdateToken = "rejected-update-token",
+            UpdateUhs = "saved-uhs",
+            UpdateExpiresAt = DateTime.UtcNow.AddHours(12)
+        };
+        File.WriteAllText(AccountPath, JsonSerializer.Serialize(saved, SerializationContext.Default.XboxAccount));
+        XboxAccountManager session = XboxAccountManager.LoadFromFile(
+            AnsiConsole.Console,
+            new LogoutClearsAccountTests.NeverCalledAuthProvider());
+        Assert.False(session.TokensAreExpired());
+
+        try
+        {
+            Exception? failure;
+            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+            try
+            {
+                failure = Record.Exception(session.ExpireTokens);
+            }
+            finally
+            {
+                SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+            }
+
+            Assert.IsAssignableFrom<IOException>(failure);
+            XboxAccountManager next = XboxAccountManager.LoadFromFile(
+                AnsiConsole.Console,
+                new LogoutClearsAccountTests.NeverCalledAuthProvider());
+            Assert.Equal(refreshToken, next.Account?.RefreshToken);
+            Assert.True(next.TokensAreExpired());
+        }
+        finally
+        {
+            lock (XboxAccountManager.StoreLock)
+            {
+                XboxAccountManager.ForgetSignIns();
+            }
+        }
+    }
+
     // A stop in the middle of a save must leave the earlier sign-in readable, so a save replaces the file. A second
     // name for the old file shows which one happened: it still holds the old content, whole.
     [Fact]

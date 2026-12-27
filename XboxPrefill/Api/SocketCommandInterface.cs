@@ -421,14 +421,15 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             {
                 lock (_loginLock)
                 {
-                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                    if (ReferenceEquals(_loginCts, loginCts))
                     {
-                        _loginCts?.Dispose();
                         _loginCts = null;
                     }
                 }
+                loginCts.Dispose();
             }
-        }, loginCts.Token);
+        // Always enter the body so finally disposes loginCts; the task outlives the login command.
+        }, CancellationToken.None);
 
         return new CommandResponse
         {
@@ -449,7 +450,11 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
         // Bump the generation so any login task still unwinding (or one that never observes
         // the cancellation below) cannot resurrect _isLoggedIn/_api once it finally settles.
-        lock (_loginLock) Interlocked.Exchange(ref _logoutGeneration, Interlocked.Increment(ref _loginGeneration));
+        lock (_loginLock)
+        {
+            Interlocked.Exchange(ref _logoutGeneration, Interlocked.Increment(ref _loginGeneration));
+            _signInFailure = null;
+        }
 
         // Logout while a login is in progress: cancel it the same way cancel-login does, then
         // fall through to the same cleanup + credential wipe below (cancel-then-forget). Xbox
@@ -833,14 +838,15 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             {
                 lock (_loginLock)
                 {
-                    if (loginGeneration == Interlocked.Read(ref _loginGeneration))
+                    if (ReferenceEquals(_loginCts, loginCts))
                     {
-                        _loginCts?.Dispose();
                         _loginCts = null;
                     }
                 }
+                loginCts.Dispose();
             }
-        }, loginCts.Token);
+        // Always enter the body so finally disposes loginCts; the task outlives the login command.
+        }, CancellationToken.None);
 
         return new CommandResponse
         {
