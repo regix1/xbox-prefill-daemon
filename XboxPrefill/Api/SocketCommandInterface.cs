@@ -428,7 +428,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 }
                 loginCts.Dispose();
             }
-        // Always enter the body so finally disposes loginCts; the task outlives the login command.
+            // Always enter the body so finally disposes loginCts; the task outlives the login command.
         }, CancellationToken.None);
 
         return new CommandResponse
@@ -845,7 +845,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 }
                 loginCts.Dispose();
             }
-        // Always enter the body so finally disposes loginCts; the task outlives the login command.
+            // Always enter the body so finally disposes loginCts; the task outlives the login command.
         }, CancellationToken.None);
 
         return new CommandResponse
