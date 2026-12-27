@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using LancachePrefill.Common;
 using Spectre.Console;
 using XboxPrefill.Api;
@@ -42,7 +44,7 @@ public sealed class LoginCancelTests
             () => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"access_denied\"}") });
         var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
 
-        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(20)));
 
         Assert.Contains("access_denied", error.Message);
         Assert.Equal(2, http.TokenPosts);
@@ -59,7 +61,7 @@ public sealed class LoginCancelTests
             () => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"access_denied\"}") });
         var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
 
-        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(20)));
 
         Assert.Contains("access_denied", error.Message);
         Assert.Equal(2, http.TokenPosts);
@@ -76,7 +78,7 @@ public sealed class LoginCancelTests
             () => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"access_denied\"}") });
         var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
 
-        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(20)));
 
         Assert.Contains("access_denied", error.Message);
         Assert.Equal(2, http.TokenPosts);
@@ -92,7 +94,7 @@ public sealed class LoginCancelTests
         using var http = new TokenPollHandler(ErrorPage, ErrorPage, ErrorPage);
         var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
 
-        var error = await Assert.ThrowsAsync<HttpRequestException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(30)));
 
         Assert.Contains("400", error.Message);
         Assert.Equal(3, http.TokenPosts);
@@ -106,7 +108,7 @@ public sealed class LoginCancelTests
             () => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"access_denied\"}") });
         var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
 
-        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(20)));
 
         Assert.Contains("access_denied", error.Message);
         Assert.Equal(2, http.TokenPosts);
@@ -122,10 +124,68 @@ public sealed class LoginCancelTests
         using var http = new TokenPollHandler(Unavailable, Unavailable, Unavailable);
         var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
 
-        var error = await Assert.ThrowsAsync<HttpRequestException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(30)));
 
         Assert.Contains("503", error.Message);
         Assert.Equal(3, http.TokenPosts);
+    }
+
+    [Fact]
+    public async Task OneHtmlPageWithStatus200KeepsPollingFiveSecondsLaterAsync()
+    {
+        using var http = new TokenPollHandler(
+            () => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("<html>Temporarily unavailable</html>", Encoding.UTF8, "text/html")
+            },
+            () => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"access_denied\"}") });
+        var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
+
+        XboxLoginException error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(20)));
+
+        Assert.Contains("access_denied", error.Message);
+        Assert.Equal(2, http.TokenPosts);
+        TimeSpan gap = http.TokenPostTimes[1] - http.TokenPostTimes[0];
+        Assert.True(gap >= TimeSpan.FromSeconds(5.2), $"Expected at least 5.2s between poll 1 and poll 2, got {gap.TotalSeconds:F2}s.");
+    }
+
+    [Fact]
+    public async Task ThreeHtmlPagesWithStatus200EndTheSignInWithErrorAsync()
+    {
+        static HttpResponseMessage HtmlPage() => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent("<html>Temporarily unavailable</html>", Encoding.UTF8, "text/html")
+        };
+        using var http = new TokenPollHandler(HtmlPage, HtmlPage, HtmlPage);
+        var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
+
+        await Assert.ThrowsAsync<JsonException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Equal(3, http.TokenPosts);
+        TimeSpan firstGap = http.TokenPostTimes[1] - http.TokenPostTimes[0];
+        TimeSpan secondGap = http.TokenPostTimes[2] - http.TokenPostTimes[1];
+        Assert.True(firstGap >= TimeSpan.FromSeconds(5.2), $"Expected at least 5.2s between poll 1 and poll 2, got {firstGap.TotalSeconds:F2}s.");
+        Assert.True(secondGap >= TimeSpan.FromSeconds(10.2), $"Expected at least 10.2s between poll 2 and poll 3, got {secondGap.TotalSeconds:F2}s.");
+    }
+
+    [Fact]
+    public async Task SlowDownAddsFiveSecondsOnlyOnceAsync()
+    {
+        using var http = new TokenPollHandler(
+            () => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"error\":\"slow_down\"}")
+            },
+            () => new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"access_denied\"}") });
+        var account = new XboxAccountManager(AnsiConsole.Console, new PresentRecorder(), http, () => { });
+
+        XboxLoginException error = await Assert.ThrowsAsync<XboxLoginException>(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(20)));
+
+        Assert.Contains("access_denied", error.Message);
+        Assert.Equal(2, http.TokenPosts);
+        TimeSpan gap = http.TokenPostTimes[1] - http.TokenPostTimes[0];
+        Assert.True(gap >= TimeSpan.FromSeconds(5.2) && gap < TimeSpan.FromSeconds(9.5),
+            $"Expected slow_down to add 5s once (between 5.2s and 9.5s), got {gap.TotalSeconds:F2}s.");
     }
 
     [Fact]
@@ -322,10 +382,13 @@ public sealed class LoginCancelTests
     private sealed class TokenPollHandler : HttpMessageHandler
     {
         private readonly Func<HttpResponseMessage>[] _tokenReplies;
+        private readonly long _startTimestamp = Stopwatch.GetTimestamp();
 
         public TokenPollHandler(params Func<HttpResponseMessage>[] tokenReplies) => _tokenReplies = tokenReplies;
 
         public int TokenPosts { get; private set; }
+
+        public List<TimeSpan> TokenPostTimes { get; } = new();
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -335,6 +398,7 @@ public sealed class LoginCancelTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
             }
 
+            TokenPostTimes.Add(Stopwatch.GetElapsedTime(_startTimestamp));
             return Task.FromResult(_tokenReplies[TokenPosts++]());
         }
     }

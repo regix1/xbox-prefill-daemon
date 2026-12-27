@@ -25,7 +25,7 @@ namespace XboxPrefill.Handlers
 
         // A renewed login whose save failed, as the text for the file. The refresh token still in the file is spent, so
         // the next account manager that finds that token there continues with this login.
-        private static (string FileRefreshToken, string RefreshToken, string Json)? _unsavedRenewal;
+        private static (string FileRefreshToken, string RefreshToken, string Json, long SignIn)? _unsavedRenewal;
 
         // Account managers and log outs are numbered in the order they come. A login is saved only while neither a log
         // out nor the login of a newer account manager came after it. A cancel changes none of these numbers.
@@ -267,7 +267,7 @@ namespace XboxPrefill.Handlers
         /// presenting the interactive device-code challenge. Used by the <c>provide-auto-login</c> path so an
         /// orchestrator can log the daemon in non-interactively using credentials it already holds.
         /// </summary>
-        public async Task ImportAndLoginAsync(string refreshToken, string deviceKeyPkcs8, CancellationToken cancellationToken = default)
+        public async Task ImportAndLoginAsync(string refreshToken, string deviceKeyPkcs8, CancellationToken cancellationToken = default, CancellationToken stopToken = default)
         {
             if (string.IsNullOrEmpty(refreshToken))
             {
@@ -277,6 +277,13 @@ namespace XboxPrefill.Handlers
             await _loginLock.WaitAsync(cancellationToken);
             try
             {
+                int canceledByStop = 0;
+                // Decide the cancellation source when the sign-in token fires: a stop cancels stopToken before
+                // the linked sign-in token, while a user cancel leaves stopToken uncanceled even if a stop follows
+                // during the renewal's 5-second grace period.
+                using CancellationTokenRegistration cancelKind = cancellationToken.Register(
+                    () => Interlocked.CompareExchange(ref canceledByStop, stopToken.IsCancellationRequested ? 1 : 2, 0));
+
                 var previousXuid = Account?.Xuid;
                 Account ??= new XboxAccount();
                 Account.RefreshToken = refreshToken;
@@ -305,8 +312,17 @@ namespace XboxPrefill.Handlers
                 var accessToken = _pendingAccessToken;
                 _pendingAccessToken = null;
 
-                await MintXstsTokensAsync(accessToken, cancellationToken);
-                await SetGamertagAsync(previousXuid, cancellationToken);
+                try
+                {
+                    await MintXstsTokensAsync(accessToken, cancellationToken);
+                    await SetGamertagAsync(previousXuid, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && Volatile.Read(ref canceledByStop) == 1)
+                {
+                    // Microsoft may have replaced the refresh token before the daemon stopped, so keep it.
+                    Save();
+                    throw;
+                }
                 Save();
             }
             finally
@@ -405,9 +421,18 @@ namespace XboxPrefill.Handlers
                 catch (HttpRequestException) when (!cancellationToken.IsCancellationRequested && failedPolls < 2)
                 {
                     // A 5xx or a dropped connection on one poll leaves the device code valid, as a timed-out poll
-                    // does. A third in a row means the endpoint is down: let it end the sign-in naming the error,
-                    // instead of polling until the code expires and reporting a timeout.
+                    // does. Slow down by 5 seconds per failure, and let a third in a row end the sign-in naming the
+                    // error instead of polling until the code expires.
                     failedPolls++;
+                    interval = interval.Add(TimeSpan.FromSeconds(5));
+                    continue;
+                }
+                catch (JsonException) when (!cancellationToken.IsCancellationRequested && failedPolls < 2)
+                {
+                    // A non-JSON page (also with status 200) is treated as a failed poll with the same 5-second backoff
+                    // and three-in-a-row limit.
+                    failedPolls++;
+                    interval = interval.Add(TimeSpan.FromSeconds(5));
                     continue;
                 }
 
@@ -830,11 +855,46 @@ namespace XboxPrefill.Handlers
                     string fileRefreshToken = _unsavedRenewal is { } earlier && earlier.RefreshToken == sentRefreshToken
                         ? earlier.FileRefreshToken
                         : sentRefreshToken;
-                    _unsavedRenewal = (fileRefreshToken, Account.RefreshToken, json);
+                    _unsavedRenewal = (fileRefreshToken, Account.RefreshToken, json, _signIn);
                     throw;
                 }
                 _unsavedRenewal = null;
                 _lastSaved = _signIn;
+            }
+        }
+
+        /// <summary>
+        /// Writes a renewed login whose earlier save failed when the login file exists. Leaves it remembered
+        /// when the file is absent (because no file means signed out) or when the write fails again.
+        /// </summary>
+        internal static bool SaveUnsavedRenewal()
+        {
+            lock (StoreLock)
+            {
+                if (_unsavedRenewal is not { } renewal)
+                {
+                    return false;
+                }
+
+                // Never create a file when none exists, because no file means signed out.
+                // Keep the renewal remembered because File.Exists also returns false for an unreadable folder.
+                if (!File.Exists(AppConfig.AccountSettingsStorePath))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    WriteStore(renewal.Json);
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+
+                _unsavedRenewal = null;
+                _lastSaved = renewal.SignIn;
+                return true;
             }
         }
 

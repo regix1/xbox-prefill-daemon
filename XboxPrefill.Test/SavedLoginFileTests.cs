@@ -24,7 +24,14 @@ public sealed class SavedLoginFileTests : IDisposable
     // Holds the real Config folder aside until it is disposed.
     private readonly SavedLoginOutlivesRefusedReadsTests _emptyConfig = new();
 
-    public void Dispose() => _emptyConfig.Dispose();
+    public void Dispose()
+    {
+        lock (XboxAccountManager.StoreLock)
+        {
+            XboxAccountManager.ForgetSignIns();
+        }
+        _emptyConfig.Dispose();
+    }
 
     // The folder in the file's place makes the delete itself fail on every system.
     [Fact]
@@ -323,6 +330,134 @@ public sealed class SavedLoginFileTests : IDisposable
 
         Assert.False(File.Exists(AccountPath), $"the {save} saved its login after the log out");
         Assert.IsType<XboxLoginException>(refusal);
+    }
+
+    [Fact]
+    public async Task UnsavedRenewalIsWrittenWhenClockAdvancesOneMinuteAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("clock-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("clock-saved"), xbox);
+
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        await using var commands = new SocketCommandInterface(0, clock);
+        var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        object progress = SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_progress");
+        progress.GetType().GetField("_logSink", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(progress, new DaemonLogSink(line => logs.Enqueue(line)));
+        await commands.StartAsync();
+
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            clock.Advance(TimeSpan.FromSeconds(60));
+            clock.Advance(TimeSpan.FromSeconds(60));
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+        Assert.DoesNotContain(logs, line => line.Contains("[WARN]", StringComparison.Ordinal) || line.Contains("[ERROR]", StringComparison.Ordinal));
+
+        clock.Advance(TimeSpan.FromSeconds(60));
+
+        Assert.Contains(logs, line => line.Contains("Saved previously unsaved Xbox login renewal", StringComparison.Ordinal));
+        lock (XboxAccountManager.StoreLock)
+        {
+            XboxAccountManager.ForgetSignIns();
+        }
+        Assert.Equal("clock-renewed", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task UnsavedRenewalIsWrittenAtStopAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("stop-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("stop-saved"), xbox);
+
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        await using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+
+        await commands.StopAsync();
+
+        lock (XboxAccountManager.StoreLock)
+        {
+            XboxAccountManager.ForgetSignIns();
+        }
+        Assert.Equal("stop-renewed", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task UnsavedRenewalIsNotWrittenAfterLogOutAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("out-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("out-saved"), xbox);
+
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        await using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+
+        CommandResponse loggedOut = await commands.HandleCommandAsync(
+            new CommandRequest { Id = "logout", Type = "logout" },
+            CancellationToken.None);
+        Assert.True(loggedOut.Success, loggedOut.Error);
+
+        clock.Advance(TimeSpan.FromSeconds(60));
+        await commands.StopAsync();
+
+        Assert.False(File.Exists(AccountPath));
+        Assert.False(SavedLoginOutlivesRefusedReadsTests.Load().HasRefreshToken);
+    }
+
+    [Fact]
+    public async Task UnsavedRenewalDoesNotReplaceANewerLoginAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var xbox = new RenewingXbox("old-renewed", "newer-login");
+        await FailToSaveTheRenewalAsync(LoadRunOut("old-saved"), xbox);
+        XboxAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
+        SelectedAppsEstimateTests.SetField(other, "_client", new HttpClient(xbox));
+        await other.ImportAndLoginAsync("handed-over", "");
+
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        await using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+        clock.Advance(TimeSpan.FromSeconds(60));
+        await commands.StopAsync();
+
+        lock (XboxAccountManager.StoreLock)
+        {
+            XboxAccountManager.ForgetSignIns();
+        }
+        Assert.Equal("newer-login", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task RenewalReceivingHtmlPageWithStatus200FailsAndKeepsSavedLoginAsync()
+    {
+        using var xbox = new HtmlTokenPageHandler();
+        XboxAccountManager account = LoadRunOut("kept-after-html");
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox));
+
+        await Assert.ThrowsAsync<JsonException>(() => account.LoginAsync(interactive: false).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal("kept-after-html", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
+    }
+
+    private sealed class HtmlTokenPageHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("<html><body>Microsoft sign-in</body></html>", System.Text.Encoding.UTF8, "text/html")
+            });
     }
 
     // A saved login whose Xbox tokens have run out.

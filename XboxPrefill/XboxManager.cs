@@ -91,9 +91,9 @@ namespace XboxPrefill
         /// Imports an MSA refresh token + device key (PKCS#8) into the encrypted store and logs in
         /// non-interactively, with the device-code fallback suppressed.
         /// </summary>
-        public async Task ImportLoginAsync(string refreshToken, string? deviceKeyPkcs8, CancellationToken cancellationToken = default)
+        public async Task ImportLoginAsync(string refreshToken, string? deviceKeyPkcs8, CancellationToken cancellationToken = default, CancellationToken stopToken = default)
         {
-            await _accountManager.ImportAndLoginAsync(refreshToken, deviceKeyPkcs8, cancellationToken);
+            await _accountManager.ImportAndLoginAsync(refreshToken, deviceKeyPkcs8, cancellationToken, stopToken);
         }
 
         private async Task DownloadMultipleAppsAsync(
@@ -445,12 +445,15 @@ namespace XboxPrefill
             string json;
             lock (SelectedAppsLock)
             {
-                if (!File.Exists(AppConfig.UserSelectedAppsPath))
+                try
                 {
+                    json = File.ReadAllText(AppConfig.UserSelectedAppsPath);
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Only a missing file or folder means nothing was saved. Any other error must reach the caller.
                     return new List<string>();
                 }
-
-                json = File.ReadAllText(AppConfig.UserSelectedAppsPath);
             }
 
             return JsonSerializer.Deserialize(json, SerializationContext.Default.ListString);

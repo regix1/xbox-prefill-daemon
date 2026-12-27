@@ -1,7 +1,11 @@
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using LancachePrefill.Common.SelectAppsTui;
 using Spectre.Console;
+using XboxPrefill.Api;
+using XboxPrefill.Models.ApiResponses;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;
@@ -9,6 +13,99 @@ namespace XboxPrefill.Test;
 [Collection("ProcessEnvironment")]
 public sealed class SelectedAppsFileTests
 {
+    [Fact]
+    public async Task MissingConfigFolder_ReadsAsEmptySelectionAsync()
+    {
+        await using StopSignalTests.DaemonProcess daemon = await StopSignalTests.DaemonProcess.StartAsync(WriteUnexpiredLogin);
+        await daemon.WaitUntilListeningAsync();
+
+        using Socket client = await ConnectAndLoginAsync(daemon.SocketPath);
+        Directory.Delete(daemon.ConfigDir, recursive: true);
+
+        using JsonDocument reply = await SendAndReadReplyAsync(client, "missing-folder", "get-selected-apps");
+        Assert.True(reply.RootElement.GetProperty("success").GetBoolean(), reply.RootElement.GetRawText());
+        Assert.Empty(reply.RootElement.GetProperty("data").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task UnreadableConfigFolder_ReportsAnErrorAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        await using StopSignalTests.DaemonProcess daemon = await StopSignalTests.DaemonProcess.StartAsync(WriteUnexpiredLogin);
+        await daemon.WaitUntilListeningAsync();
+
+        using Socket client = await ConnectAndLoginAsync(daemon.SocketPath);
+        Directory.Delete(daemon.ConfigDir, recursive: true);
+        Directory.CreateSymbolicLink(daemon.ConfigDir, daemon.ConfigDir);
+
+        using JsonDocument reply = await SendAndReadReplyAsync(client, "unreadable-folder", "get-selected-apps");
+        Assert.False(reply.RootElement.GetProperty("success").GetBoolean(),
+            $"An unreadable Config folder returned success instead of an error: {reply.RootElement.GetRawText()}");
+        Assert.False(string.IsNullOrWhiteSpace(reply.RootElement.GetProperty("error").GetString()),
+            reply.RootElement.GetRawText());
+    }
+
+    private static void WriteUnexpiredLogin(string configDir)
+    {
+        string accountPath = Path.Combine(configDir, Path.GetFileName(AppConfig.AccountSettingsStorePath));
+        var account = new XboxAccount
+        {
+            RefreshToken = "saved-refresh-token",
+            DisplayName = "saved-gamertag",
+            XboxLiveToken = "saved-titlehub-token",
+            XboxLiveUhs = "saved-uhs",
+            XboxLiveExpiresAt = DateTime.UtcNow.AddHours(12),
+            UpdateToken = "saved-update-token",
+            UpdateUhs = "saved-uhs",
+            UpdateExpiresAt = DateTime.UtcNow.AddHours(12)
+        };
+        File.WriteAllText(accountPath, JsonSerializer.Serialize(account, SerializationContext.Default.XboxAccount));
+    }
+
+    private static async Task<Socket> ConnectAndLoginAsync(string socketPath)
+    {
+        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath));
+        using var stream = new NetworkStream(socket, ownsSocket: false);
+        await StopSignalTests.WriteFrameAsync(stream, new CommandRequest { Id = "login", Type = "login" });
+
+        DateTime limit = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < limit)
+        {
+            using JsonDocument frame = await CacheStatusTests.ReadFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(10));
+            if (frame.RootElement.TryGetProperty("type", out JsonElement type)
+                && type.GetString() == "auth-state"
+                && frame.RootElement.GetProperty("data").GetProperty("state").GetString() == "logged-in")
+            {
+                return socket;
+            }
+        }
+
+        socket.Dispose();
+        throw new TimeoutException("Daemon did not finish signing in with the unexpired saved login.");
+    }
+
+    private static async Task<JsonDocument> SendAndReadReplyAsync(Socket socket, string id, string commandType)
+    {
+        using var stream = new NetworkStream(socket, ownsSocket: false);
+        await StopSignalTests.WriteFrameAsync(stream, new CommandRequest { Id = id, Type = commandType });
+
+        DateTime limit = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < limit)
+        {
+            JsonDocument frame = await CacheStatusTests.ReadFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(10));
+            if (frame.RootElement.TryGetProperty("id", out JsonElement replyId)
+                && replyId.GetString() == id)
+            {
+                return frame;
+            }
+            frame.Dispose();
+        }
+
+        throw new TimeoutException($"Timed out waiting for reply to {commandType} ({id}).");
+    }
+
     // The socket server answers clients at the same time, so a status read can meet a save of the selection.
     [Fact]
     public async Task ConcurrentSavesAndReads_NeverSeeAPartialList()

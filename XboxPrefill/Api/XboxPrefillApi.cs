@@ -92,7 +92,7 @@ public sealed class XboxPrefillApi : IDisposable
     /// Non-interactive login: imports a supplied MSA refresh token + device key (PKCS#8) into the
     /// encrypted store, then mints XSTS tokens. The device-code fallback is suppressed for this path.
     /// </summary>
-    public async Task InitializeWithImportAsync(string refreshToken, string? deviceKeyPkcs8, CancellationToken cancellationToken = default)
+    public async Task InitializeWithImportAsync(string refreshToken, string? deviceKeyPkcs8, CancellationToken cancellationToken = default, CancellationToken stopToken = default)
     {
         ThrowIfDisposed();
 
@@ -106,7 +106,7 @@ public sealed class XboxPrefillApi : IDisposable
         {
             BuildManager();
 
-            await _xboxManager!.ImportLoginAsync(refreshToken, deviceKeyPkcs8, cancellationToken);
+            await _xboxManager!.ImportLoginAsync(refreshToken, deviceKeyPkcs8, cancellationToken, stopToken);
             _isInitialized = true;
 
             _progress.OnOperationCompleted("Initializing Xbox connection (imported credentials)", timer.Elapsed);

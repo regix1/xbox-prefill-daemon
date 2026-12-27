@@ -25,6 +25,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     private CancellationTokenSource? _loginCts;
     private XboxPrefillApi? _api;
     private Task? _loginTask;
+    private ITimer? _renewalTimer;
     private volatile bool _isLoggedIn;
     private volatile bool _isLoggingIn;
     // Why the last sign-in failed, until the next one starts. Written under _loginLock before _isLoggingIn changes, so a
@@ -67,6 +68,10 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     // How long logout waits for an in-flight login task to unwind before force-cleaning up
     // anyway. Logout must never hang on a stuck login.
     private static readonly TimeSpan LogoutLoginTaskTimeout = TimeSpan.FromSeconds(8);
+
+    // Above the 5 seconds a sent renewal may take and below the 7 seconds the manager waits on stop.
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan UnsavedRenewalRetryInterval = TimeSpan.FromSeconds(60);
 
     private static readonly HashSet<string> PreLoginCommands = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -125,6 +130,11 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         _progress.OnLog(LogLevel.Info, "Starting socket command interface...");
 
         await _socketServer.StartAsync(cancellationToken);
+        _renewalTimer = _clock.CreateTimer(
+            _ => TrySaveUnsavedRenewal(),
+            null,
+            UnsavedRenewalRetryInterval,
+            UnsavedRenewalRetryInterval);
 
         await BroadcastStatusAsync("awaiting-login", "Login required before other commands can be executed");
 
@@ -133,10 +143,70 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
     public async Task StopAsync()
     {
+        long stopStart = Stopwatch.GetTimestamp();
+        _renewalTimer?.Dispose();
+        _renewalTimer = null;
         await _cts.CancelAsync();
-        await _prefillOperation.CancelAllAndWaitAsync();
-        await _socketServer.StopAsync();
+
+        Task prefillsDrain = _prefillOperation.CancelAllAndWaitAsync();
+        Task loginDrain = _loginTask ?? Task.CompletedTask;
+        Task serverDrain = _socketServer.StopAsync();
+        Task allDrains = Task.WhenAll(prefillsDrain, loginDrain, serverDrain);
+
+        TimeSpan Remaining()
+        {
+            TimeSpan left = StopTimeout - Stopwatch.GetElapsedTime(stopStart);
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        }
+
+        TimeSpan renewalWait = Remaining();
+        if (renewalWait > TimeSpan.FromSeconds(5))
+        {
+            renewalWait = TimeSpan.FromSeconds(5);
+        }
+
+        Task drainsDone = await Task.WhenAny(allDrains, Task.Delay(renewalWait, CancellationToken.None));
+        bool saveFinished = false;
+        TimeSpan saveBudget = Remaining();
+        if (saveBudget > TimeSpan.Zero)
+        {
+            Task saveTask = Task.Run(TrySaveUnsavedRenewal);
+            saveFinished = await Task.WhenAny(saveTask, Task.Delay(saveBudget, CancellationToken.None)) == saveTask;
+        }
+
+        if (drainsDone != allDrains && !allDrains.IsCompleted)
+        {
+            TimeSpan remaining = Remaining();
+            if (remaining > TimeSpan.Zero)
+            {
+                await Task.WhenAny(allDrains, Task.Delay(remaining, CancellationToken.None));
+            }
+        }
+
+        if (loginDrain.IsFaulted)
+        {
+            _progress.OnLog(LogLevel.Debug, $"Login task failed during stop: {loginDrain.Exception?.GetBaseException().Message}");
+        }
+
+        if (!allDrains.IsCompleted || !saveFinished)
+        {
+            _progress.OnLog(LogLevel.Warning, "Stop limit reached with work still running; exiting without disposing it");
+            // The process ends now, and DisposeAsync checks _disposed so it leaves resources held by running work alone.
+            _disposed = true;
+            return;
+        }
+
+        if (prefillsDrain.IsFaulted) await prefillsDrain;
+        if (serverDrain.IsFaulted) await serverDrain;
         _progress.OnLog(LogLevel.Info, "Socket command interface stopped");
+    }
+
+    private void TrySaveUnsavedRenewal()
+    {
+        if (Handlers.XboxAccountManager.SaveUnsavedRenewal())
+        {
+            _progress.OnLog(LogLevel.Info, "Saved previously unsaved Xbox login renewal");
+        }
     }
 
     internal async Task<CommandResponse> HandleCommandAsync(CommandRequest request, CancellationToken cancellationToken)
@@ -480,19 +550,24 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             }
         }
 
-        await _prefillOperation.CancelAllAndWaitAsync(cancellationToken);
-        CleanupApiInstance();
-
-        // Wipe the persisted account file AND its storage.key so the refresh token cannot linger
-        // (or be silently re-decrypted by a later login re-using the same key) after logout.
-        // Session 20260703-221336-2070027597 (RC6): logout previously deleted only the account
-        // file, leaving storage.key on disk - any subsequent login re-persisted a token the SAME
-        // key could still decrypt, making the erase-on-stop/clear-logins policy incomplete.
-        // From here on no sign-in that began before can save its login, however late it ends.
-        lock (Handlers.XboxAccountManager.StoreLock)
+        try
         {
-            EraseAccountStore(_progress);
-            Handlers.XboxAccountManager.ForgetSignIns();
+            await _prefillOperation.CancelAllAndWaitAsync(cancellationToken);
+            CleanupApiInstance();
+        }
+        finally
+        {
+            // Wipe the persisted account file AND its storage.key so the refresh token cannot linger
+            // (or be silently re-decrypted by a later login re-using the same key) after logout.
+            // Session 20260703-221336-2070027597 (RC6): logout previously deleted only the account
+            // file, leaving storage.key on disk - any subsequent login re-persisted a token the SAME
+            // key could still decrypt, making the erase-on-stop/clear-logins policy incomplete.
+            // From here on no sign-in that began before can save its login, however late it ends.
+            lock (Handlers.XboxAccountManager.StoreLock)
+            {
+                EraseAccountStore(_progress);
+                Handlers.XboxAccountManager.ForgetSignIns();
+            }
         }
 
         _progress.OnLog(LogLevel.Info, "Logged out");
@@ -753,6 +828,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             _clock);
         long loginGeneration;
         CancellationTokenSource loginCts;
+        CancellationToken stopToken;
         lock (_loginLock)
         {
             loginGeneration = Interlocked.Increment(ref _loginGeneration);
@@ -762,7 +838,8 @@ public sealed class SocketCommandInterface : IAsyncDisposable
             _isLoggingIn = true;
 
             _loginCts?.Dispose();
-            _loginCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            stopToken = _cts.Token;
+            _loginCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
             loginCts = _loginCts;
             _api = api;
         }
@@ -774,7 +851,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
         {
             try
             {
-                await api.InitializeWithImportAsync(refreshToken, deviceKey, loginCts.Token);
+                await api.InitializeWithImportAsync(refreshToken, deviceKey, loginCts.Token, stopToken);
 
                 lock (_loginLock)
                 {
@@ -1364,6 +1441,8 @@ public sealed class SocketCommandInterface : IAsyncDisposable
     {
         if (_disposed) return;
 
+        _renewalTimer?.Dispose();
+        _renewalTimer = null;
         await _cts.CancelAsync();
         _loginCts?.Dispose();
         await _prefillOperation.DisposeAsync().AsTask();

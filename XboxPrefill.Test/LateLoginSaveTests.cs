@@ -1,5 +1,11 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text.Json;
+using LancachePrefill.Common;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
+using XboxPrefill.Models.ApiResponses;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;
@@ -119,6 +125,179 @@ public sealed class LateLoginSaveTests : IDisposable
 
         Assert.True(found == "forgotten-saved",
             $"The log out left the renewed login in memory: the container reads '{found}' from a file that holds 'forgotten-saved'");
+    }
+
+    [Theory]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task StopDuringHeldRenewalSavesTheNewLoginAsync(string command)
+    {
+        SavedLoginFileTests.LoadRunOut(Saved);
+        await using var commands = new SocketCommandInterface(0);
+        using var microsoft = new AccountRefreshTests.LoginHandler();
+        CommandRequest request = command == "login"
+            ? new CommandRequest { Id = "login", Type = "login" }
+            : DaemonCommandTests.EncryptedAutoLogin();
+        Task signIn = await StartRenewalAsync(commands, request, microsoft);
+
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signInCts = (CancellationTokenSource)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_loginCts");
+        using CancellationTokenRegistration registration = signInCts.Token.Register(() => canceled.TrySetResult());
+        Task stop = commands.StopAsync();
+        await canceled.Task.WaitAsync(_limit);
+        Assert.False(stop.IsCompleted, "StopAsync returned before the held sign-in renewal finished.");
+
+        microsoft.Release.TrySetResult();
+        await stop.WaitAsync(_limit);
+        Assert.True(signIn.IsCompleted, "StopAsync returned before the sign-in task completed.");
+        await signIn.WaitAsync(_limit);
+
+        string? found = SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken;
+        Assert.Equal(Renewed, found);
+    }
+
+    [Fact]
+    public async Task CancelOfAutoLoginDuringHeldRenewalSavesNothingEvenWhenStopFollowsAsync()
+    {
+        SavedLoginFileTests.LoadRunOut(Saved);
+        await using var commands = new SocketCommandInterface(0);
+        using var microsoft = new AccountRefreshTests.LoginHandler();
+        Task signIn = await StartRenewalAsync(commands, DaemonCommandTests.EncryptedAutoLogin(), microsoft);
+
+        var signInCts = (CancellationTokenSource)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_loginCts");
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration cancelRegistration = signInCts.Token.Register(() => canceled.TrySetResult());
+        Task<CommandResponse> cancelTask = Task.Run(() => SendAsync(commands, "cancel-login"));
+        await canceled.Task.WaitAsync(_limit);
+        // HandleCancelLoginAsync blocks in ClearAccount until the renewal finishes; let cancel callbacks record user cancel before stop runs.
+        await Task.Delay(50);
+
+        var stopCts = (CancellationTokenSource)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_cts");
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration stopRegistration = stopCts.Token.Register(() => stopped.TrySetResult());
+        Task stop = commands.StopAsync();
+        await stopped.Task.WaitAsync(_limit);
+
+        Assert.False(signIn.IsCompleted, "Sign-in ended before Microsoft answered the held renewal.");
+        microsoft.Release.TrySetResult();
+        CommandResponse cancelReply = await cancelTask.WaitAsync(_limit);
+        Assert.True(cancelReply.Success, cancelReply.Error);
+        await stop.WaitAsync(_limit);
+        Assert.True(signIn.IsCompleted, "StopAsync returned before the sign-in task completed.");
+        await signIn.WaitAsync(_limit);
+
+        string? found = SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken;
+        Assert.Equal(Saved, found);
+    }
+
+    [Fact]
+    public async Task LogOutCutOffByStopDuringHeldPrefillRenewalLeavesNoLoginFileAsync()
+    {
+        XboxAccountManager account = SavedLoginFileTests.LoadRunOut(Saved);
+        using var microsoft = new AccountRefreshTests.LoginHandler();
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(microsoft));
+        var prefillCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var protocol = new PrefillProtocol(1, "1");
+        await using var commands = new SocketCommandInterface(0, protocol, async (_, token) =>
+        {
+            using CancellationTokenRegistration registration = token.Register(() => prefillCanceled.TrySetResult());
+            await account.LoginAsync(interactive: false, token);
+        });
+        var owner = (OwnedOperationCoordinator)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_prefillOperation");
+        try
+        {
+            CommandResponse started = await commands.HandleCommandAsync(ConcurrentPrefillTests.Start("renew", protocol), CancellationToken.None);
+            Assert.True(started.Success, started.Error);
+            await microsoft.Entered.Task.WaitAsync(_limit);
+
+            using var logoutCancel = new CancellationTokenSource();
+            Task<CommandResponse> logout = commands.HandleCommandAsync(
+                new CommandRequest { Id = "logout", Type = "logout" },
+                logoutCancel.Token);
+            await prefillCanceled.Task.WaitAsync(_limit);
+
+            await logoutCancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => logout.WaitAsync(_limit));
+
+            microsoft.Release.TrySetResult();
+            await ConcurrentPrefillTests.WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
+
+            Assert.False(File.Exists(AppConfig.AccountSettingsStorePath), "The late renewal wrote the login file back after logout.");
+            Assert.False(SavedLoginOutlivesRefusedReadsTests.Load().HasRefreshToken);
+        }
+        finally
+        {
+            microsoft.Release.TrySetResult();
+            lock (XboxAccountManager.StoreLock)
+            {
+                XboxAccountManager.ForgetSignIns();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AnOrdinaryLogOutSendsNoAuthRequiredAsync()
+    {
+        string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
+        Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
+        XboxAccountManager account = SavedLoginFileTests.LoadRunOut(Saved);
+        using var microsoft = new AccountRefreshTests.LoginHandler();
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(microsoft));
+        var prefillCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var protocol = new PrefillProtocol(1, "1");
+        int port = CacheStatusTests.GetUnusedTcpPort();
+        await using var commands = new SocketCommandInterface(port, protocol, async (_, token) =>
+        {
+            using CancellationTokenRegistration registration = token.Register(() => prefillCanceled.TrySetResult());
+            await account.LoginAsync(interactive: false, token);
+        });
+        try
+        {
+            await commands.StartAsync();
+            object server = SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_socketServer");
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            await ConcurrentPrefillTests.WaitUntilAsync(
+                () => ((System.Collections.IDictionary)SavedLoginOutlivesRefusedReadsTests.PrivateField(server, "_clients")).Count == 1);
+
+            CommandResponse started = await commands.HandleCommandAsync(ConcurrentPrefillTests.Start("renew", protocol), CancellationToken.None);
+            Assert.True(started.Success, started.Error);
+            await microsoft.Entered.Task.WaitAsync(_limit);
+
+            Task<CommandResponse> logout = SendAsync(commands, "logout");
+            await prefillCanceled.Task.WaitAsync(_limit);
+            microsoft.Release.TrySetResult();
+            CommandResponse loggedOut = await logout.WaitAsync(_limit);
+            Assert.True(loggedOut.Success, loggedOut.Error);
+
+            await StopSignalTests.WriteFrameAsync(client.GetStream(), new CommandRequest { Id = "status-after", Type = "status" });
+            var authStates = new List<string>();
+            while (true)
+            {
+                using JsonDocument frame = await CacheStatusTests.ReadFrameAsync(client.GetStream()).WaitAsync(_limit);
+                if (frame.RootElement.TryGetProperty("type", out JsonElement type) && type.GetString() == "auth-state")
+                {
+                    authStates.Add(frame.RootElement.GetProperty("data").GetProperty("state").GetString() ?? string.Empty);
+                }
+                else if (frame.RootElement.TryGetProperty("id", out JsonElement id) && id.GetString() == "status-after")
+                {
+                    break;
+                }
+            }
+
+            Assert.DoesNotContain("auth-required", authStates);
+            Assert.False(File.Exists(AppConfig.AccountSettingsStorePath));
+        }
+        finally
+        {
+            microsoft.Release.TrySetResult();
+            await commands.StopAsync();
+            Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
+            lock (XboxAccountManager.StoreLock)
+            {
+                XboxAccountManager.ForgetSignIns();
+            }
+        }
     }
 
     private static IEnumerable<Step[]> Orders(Step[] done, Step[] left)
