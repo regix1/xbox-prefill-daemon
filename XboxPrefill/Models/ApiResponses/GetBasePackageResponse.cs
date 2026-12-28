@@ -2,7 +2,8 @@ namespace XboxPrefill.Models.ApiResponses
 {
     /// <summary>
     /// Response from <c>packagespc.xboxlive.com/GetBasePackage/{ContentId}</c>. Lists every file that makes up
-    /// the package, each with its CDN root paths + relative url. Ported from MsixvcPackageDownloader.
+    /// the package, each with its CDN root paths + relative url. The address and the field names are the service's
+    /// own; LukeFZ/MsixvcPackageDownloader documented them earlier.
     /// </summary>
     public sealed class GetBasePackageResponse
     {

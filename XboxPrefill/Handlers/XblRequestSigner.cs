@@ -1,8 +1,8 @@
 namespace XboxPrefill.Handlers
 {
     /// <summary>
-    /// Signs Xbox Live requests with the device identity's P-256 ECDSA key (ProofOfPossession). Ported from
-    /// MsixvcPackageDownloader / the validated Python PoC. Uses the built-in <see cref="ECDsa"/> (nistP256),
+    /// Signs Xbox Live requests with the device identity's P-256 ECDSA key (ProofOfPossession). The signed layout
+    /// follows Microsoft's request-signing protocol for Xbox Live. Uses the built-in <see cref="ECDsa"/> (nistP256),
     /// an IEEE-P1363 (r||s, NOT DER) 64-byte signature, and a Windows-filetime timestamp.
     ///
     /// One signer instance == one stable device identity. The key is generated once and persisted (PKCS#8) so
