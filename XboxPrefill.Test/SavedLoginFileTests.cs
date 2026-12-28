@@ -890,9 +890,7 @@ public sealed class SavedLoginFileTests : IDisposable
 
     private static string ReservedPathOf(XboxAccountManager account)
     {
-        long signIn = (long)typeof(XboxAccountManager)
-            .GetField("_signIn", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(account)!;
+        long signIn = (long)SavedLoginOutlivesRefusedReadsTests.PrivateField(account, "_signIn");
         return $"{AccountPath}.{signIn}.reserved";
     }
 
