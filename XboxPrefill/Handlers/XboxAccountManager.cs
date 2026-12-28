@@ -192,7 +192,15 @@ namespace XboxPrefill.Handlers
                         if (!string.IsNullOrWhiteSpace(gamertag))
                         {
                             Account.DisplayName = gamertag;
-                            Save();
+                            try
+                            {
+                                Save();
+                            }
+                            catch (Exception ex) when (ex is not XboxLoginException)
+                            {
+                                _ansiConsole.LogMarkupLine(
+                                    $"Could not save Xbox display name ({ex.GetType().Name}); continuing with it in memory.");
+                            }
                         }
                     }
                     return;
@@ -841,7 +849,18 @@ namespace XboxPrefill.Handlers
                         ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
                         manager.Account = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.XboxAccount);
                         // Not a new login, so it does not count as one that was saved.
-                        if (manager.Account != null) WriteStore(JsonSerializer.Serialize(manager.Account, SerializationContext.Default.XboxAccount));
+                        if (manager.Account != null)
+                        {
+                            try
+                            {
+                                WriteStore(JsonSerializer.Serialize(manager.Account, SerializationContext.Default.XboxAccount));
+                            }
+                            catch (Exception ex)
+                            {
+                                ansiConsole.LogMarkupLine(
+                                    $"Could not save migrated account credentials ({ex.GetType().Name}); continuing with the login in memory.");
+                            }
+                        }
                     }
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
@@ -918,8 +937,9 @@ namespace XboxPrefill.Handlers
         }
 
         /// <summary>
-        /// Writes a renewed login whose earlier save failed when the login file exists. Leaves it remembered
-        /// when the file is absent (because no file means signed out) or when the write fails again.
+        /// Writes a renewed login whose earlier save failed. Writes only while the store file still holds the token
+        /// that was renewed, so it never recreates a signed-out file or replaces a newer login, and keeps the login in
+        /// memory when reading or writing fails.
         /// </summary>
         internal static bool SaveUnsavedRenewal()
         {
@@ -934,6 +954,28 @@ namespace XboxPrefill.Handlers
                 // Keep the renewal remembered because File.Exists also returns false for an unreadable folder.
                 if (!File.Exists(AppConfig.AccountSettingsStorePath))
                 {
+                    return false;
+                }
+
+                XboxAccount? stored;
+                try
+                {
+                    string rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
+                    string json = TokenStorageEncryption.IsEncrypted(rawContent)
+                        ? TokenStorageEncryption.Decrypt(rawContent)
+                        : rawContent;
+                    stored = JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount);
+                }
+                catch (Exception)
+                {
+                    // Keep the renewal for the next try; callers run on a timer or at stop and must not throw or repeat log lines.
+                    return false;
+                }
+
+                if (stored?.RefreshToken != renewal.FileRefreshToken)
+                {
+                    // Another login replaced the file on disk, so this renewal is no longer the current account.
+                    _unsavedRenewal = null;
                     return false;
                 }
 
