@@ -516,7 +516,7 @@ public sealed class CacheStatusTests
         }
     }
 
-    private static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
+    internal static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(
             request,

@@ -328,9 +328,12 @@ public sealed class AuthLossAndAccountSaveTests : IDisposable
     }
 
     internal static void SeedUnexpiredAccount(string refreshToken)
+        => File.WriteAllText(AccountPath, JsonSerializer.Serialize(UnexpiredAccount(refreshToken), SerializationContext.Default.XboxAccount));
+
+    internal static XboxAccount UnexpiredAccount(string refreshToken)
     {
         using XblRequestSigner signer = XblRequestSigner.CreateNew();
-        XboxAccount saved = new XboxAccount
+        return new XboxAccount
         {
             RefreshToken = refreshToken,
             RefreshTokenIssuedUtc = DateTime.UtcNow,
@@ -344,7 +347,6 @@ public sealed class AuthLossAndAccountSaveTests : IDisposable
             UpdateUhs = "saved-uhs",
             UpdateExpiresAt = DateTime.UtcNow.AddHours(12)
         };
-        File.WriteAllText(AccountPath, JsonSerializer.Serialize(saved, SerializationContext.Default.XboxAccount));
     }
 
     private sealed class UnauthorizedTitleHubHandler : HttpMessageHandler

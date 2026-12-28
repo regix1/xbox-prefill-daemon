@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
-using System.Text.Json;
 using LancachePrefill.Common;
 using XboxPrefill.Api;
 using XboxPrefill.Models.ApiResponses;
@@ -88,7 +87,7 @@ public sealed class StopSignalTests
 
             using var client = new TcpClient();
             await client.ConnectAsync(System.Net.IPAddress.Loopback, port);
-            await WriteFrameAsync(client.GetStream(), new CommandRequest { Id = "stuck-status", Type = "status" });
+            await CacheStatusTests.WriteCommandAsync(client.GetStream(), new CommandRequest { Id = "stuck-status", Type = "status" });
             await commandEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
             Stopwatch timer = Stopwatch.StartNew();
@@ -123,14 +122,6 @@ public sealed class StopSignalTests
         {
             Assert.True(killer.ExitCode == 0, $"kill -TERM {processId} exited with {killer.ExitCode}: {stderr}");
         }
-    }
-
-    internal static async Task WriteFrameAsync(Stream stream, CommandRequest request)
-    {
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(request, DaemonSerializationContext.Default.CommandRequest);
-        await stream.WriteAsync(BitConverter.GetBytes(json.Length));
-        await stream.WriteAsync(json);
-        await stream.FlushAsync();
     }
 
     internal sealed class DaemonProcess : IAsyncDisposable

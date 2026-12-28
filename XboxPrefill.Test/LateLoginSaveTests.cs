@@ -270,7 +270,7 @@ public sealed class LateLoginSaveTests : IDisposable
             CommandResponse loggedOut = await logout.WaitAsync(_limit);
             Assert.True(loggedOut.Success, loggedOut.Error);
 
-            await StopSignalTests.WriteFrameAsync(client.GetStream(), new CommandRequest { Id = "status-after", Type = "status" });
+            await CacheStatusTests.WriteCommandAsync(client.GetStream(), new CommandRequest { Id = "status-after", Type = "status" });
             var authStates = new List<string>();
             while (true)
             {

@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
-using System.Text;
 using System.Text.Json;
 using XboxPrefill.Api;
 
@@ -42,20 +41,20 @@ public sealed class UnauthenticatedClientEventTests
             using var manager = new TcpClient();
             await manager.ConnectAsync(IPAddress.Loopback, port);
             var managerStream = manager.GetStream();
-            await WriteCommandAsync(managerStream, new CommandRequest
+            await CacheStatusTests.WriteCommandAsync(managerStream, new CommandRequest
             {
                 Id = "auth-id",
                 Type = "auth",
                 Parameters = new Dictionary<string, string> { ["secret"] = Secret }
             });
-            using (var authReply = await ReadFrameAsync(managerStream).WaitAsync(TimeSpan.FromSeconds(5)))
+            using (JsonDocument authReply = await CacheStatusTests.ReadFrameAsync(managerStream).WaitAsync(TimeSpan.FromSeconds(5)))
             {
                 Assert.True(authReply.RootElement.GetProperty("success").GetBoolean());
             }
 
             await server.BroadcastCredentialChallengeAsync(new CredentialChallengeEvent(
                 SecureCredentialExchange.CreateChallenge("device-code", "https://www.microsoft.com/link", "SIGNCODE")));
-            using (var managerEvent = await ReadFrameAsync(managerStream).WaitAsync(TimeSpan.FromSeconds(5)))
+            using (JsonDocument managerEvent = await CacheStatusTests.ReadFrameAsync(managerStream).WaitAsync(TimeSpan.FromSeconds(5)))
             {
                 Assert.Equal("credential-challenge", managerEvent.RootElement.GetProperty("type").GetString());
             }
@@ -63,8 +62,8 @@ public sealed class UnauthenticatedClientEventTests
             // The bystander now sends a command without the secret. Its first frame must be the refusal of that
             // command; a sign-in event ahead of it means the code was pushed to a client that never authenticated.
             var bystanderStream = bystander.GetStream();
-            await WriteCommandAsync(bystanderStream, new CommandRequest { Id = "status-id", Type = "status" });
-            using var first = await ReadFrameAsync(bystanderStream).WaitAsync(TimeSpan.FromSeconds(5));
+            await CacheStatusTests.WriteCommandAsync(bystanderStream, new CommandRequest { Id = "status-id", Type = "status" });
+            using JsonDocument first = await CacheStatusTests.ReadFrameAsync(bystanderStream).WaitAsync(TimeSpan.FromSeconds(5));
             var firstType = first.RootElement.TryGetProperty("type", out var type) ? type.GetString() : null;
             Assert.True(firstType != "credential-challenge",
                 "A client that never sent the socket secret received the sign-in event: " + first.RootElement.GetRawText());
@@ -76,23 +75,6 @@ public sealed class UnauthenticatedClientEventTests
             await server.StopAsync();
             Environment.SetEnvironmentVariable(SocketSecretVariable, originalSecret);
         }
-    }
-
-    private static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
-    {
-        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request, DaemonSerializationContext.Default.CommandRequest));
-        await stream.WriteAsync(BitConverter.GetBytes(bytes.Length));
-        await stream.WriteAsync(bytes);
-        await stream.FlushAsync();
-    }
-
-    private static async Task<JsonDocument> ReadFrameAsync(NetworkStream stream)
-    {
-        var length = new byte[4];
-        await stream.ReadExactlyAsync(length);
-        var body = new byte[BitConverter.ToInt32(length, 0)];
-        await stream.ReadExactlyAsync(body);
-        return JsonDocument.Parse(body);
     }
 
     private static int GetUnusedTcpPort()

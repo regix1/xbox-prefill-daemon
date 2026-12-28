@@ -49,17 +49,7 @@ public sealed class SelectedAppsFileTests
     private static void WriteUnexpiredLogin(string configDir)
     {
         string accountPath = Path.Combine(configDir, Path.GetFileName(AppConfig.AccountSettingsStorePath));
-        var account = new XboxAccount
-        {
-            RefreshToken = "saved-refresh-token",
-            DisplayName = "saved-gamertag",
-            XboxLiveToken = "saved-titlehub-token",
-            XboxLiveUhs = "saved-uhs",
-            XboxLiveExpiresAt = DateTime.UtcNow.AddHours(12),
-            UpdateToken = "saved-update-token",
-            UpdateUhs = "saved-uhs",
-            UpdateExpiresAt = DateTime.UtcNow.AddHours(12)
-        };
+        XboxAccount account = AuthLossAndAccountSaveTests.UnexpiredAccount("saved-refresh-token");
         File.WriteAllText(accountPath, JsonSerializer.Serialize(account, SerializationContext.Default.XboxAccount));
     }
 
@@ -68,7 +58,7 @@ public sealed class SelectedAppsFileTests
         var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath));
         using var stream = new NetworkStream(socket, ownsSocket: false);
-        await StopSignalTests.WriteFrameAsync(stream, new CommandRequest { Id = "login", Type = "login" });
+        await CacheStatusTests.WriteCommandAsync(stream, new CommandRequest { Id = "login", Type = "login" });
 
         DateTime limit = DateTime.UtcNow.AddSeconds(10);
         while (DateTime.UtcNow < limit)
@@ -89,7 +79,7 @@ public sealed class SelectedAppsFileTests
     private static async Task<JsonDocument> SendAndReadReplyAsync(Socket socket, string id, string commandType)
     {
         using var stream = new NetworkStream(socket, ownsSocket: false);
-        await StopSignalTests.WriteFrameAsync(stream, new CommandRequest { Id = id, Type = commandType });
+        await CacheStatusTests.WriteCommandAsync(stream, new CommandRequest { Id = id, Type = commandType });
 
         DateTime limit = DateTime.UtcNow.AddSeconds(10);
         while (DateTime.UtcNow < limit)

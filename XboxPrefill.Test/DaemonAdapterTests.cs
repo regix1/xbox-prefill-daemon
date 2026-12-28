@@ -46,9 +46,9 @@ public sealed class DaemonAdapterTests
             await client.ConnectAsync(IPAddress.Loopback, port);
             var stream = client.GetStream();
 
-            await WriteCommandAsync(stream, new CommandRequest { Id = "slow-id", Type = "slow" });
+            await CacheStatusTests.WriteCommandAsync(stream, new CommandRequest { Id = "slow-id", Type = "slow" });
             await slowCommandStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await WriteCommandAsync(stream, new CommandRequest { Id = "status-id", Type = "status" });
+            await CacheStatusTests.WriteCommandAsync(stream, new CommandRequest { Id = "status-id", Type = "status" });
 
             var firstResponse = await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal("status-id", firstResponse.Id);
@@ -102,7 +102,7 @@ public sealed class DaemonAdapterTests
             await server.StartAsync();
             using var client = new TcpClient();
             await client.ConnectAsync(IPAddress.Loopback, port);
-            await WriteCommandAsync(
+            await CacheStatusTests.WriteCommandAsync(
                 client.GetStream(),
                 new CommandRequest { Id = "blocked-id", Type = "blocked" });
             await handlerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -175,12 +175,12 @@ public sealed class DaemonAdapterTests
             using var client = new TcpClient();
             await client.ConnectAsync(IPAddress.Loopback, port);
             var stream = client.GetStream();
-            await WriteCommandAsync(stream, new CommandRequest { Id = "status-id", Type = "status" });
+            await CacheStatusTests.WriteCommandAsync(stream, new CommandRequest { Id = "status-id", Type = "status" });
             Assert.Equal("status-id", (await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(5))).Id);
 
             new SocketCommandInterface.SocketProgress { SocketServer = server }.OnError("failure");
 
-            using var frame = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            using JsonDocument frame = await CacheStatusTests.ReadFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal("progress", frame.RootElement.GetProperty("type").GetString());
             Assert.Equal("failed", frame.RootElement.GetProperty("data").GetProperty("state").GetString());
         }
@@ -204,29 +204,10 @@ public sealed class DaemonAdapterTests
         }
     }
 
-    private static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
-    {
-        var payload = JsonSerializer.SerializeToUtf8Bytes(
-            request,
-            DaemonSerializationContext.Default.CommandRequest);
-        await stream.WriteAsync(BitConverter.GetBytes(payload.Length));
-        await stream.WriteAsync(payload);
-        await stream.FlushAsync();
-    }
-
     private static async Task<CommandResponse> ReadResponseAsync(NetworkStream stream)
     {
-        using var frame = await ReadJsonFrameAsync(stream);
+        using JsonDocument frame = await CacheStatusTests.ReadFrameAsync(stream);
         return frame.RootElement.Deserialize(DaemonSerializationContext.Default.CommandResponse)
             ?? throw new InvalidOperationException("Response frame was empty.");
-    }
-
-    private static async Task<JsonDocument> ReadJsonFrameAsync(NetworkStream stream)
-    {
-        var lengthBytes = new byte[4];
-        await stream.ReadExactlyAsync(lengthBytes);
-        var payload = new byte[BitConverter.ToInt32(lengthBytes, 0)];
-        await stream.ReadExactlyAsync(payload);
-        return JsonDocument.Parse(payload);
     }
 }
