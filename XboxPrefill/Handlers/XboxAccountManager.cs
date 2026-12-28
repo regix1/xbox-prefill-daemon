@@ -865,6 +865,12 @@ namespace XboxPrefill.Handlers
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
                 {
+                    if (_unsavedRenewal is { } unsavedRenewal)
+                    {
+                        // Keep the damaged file so SaveUnsavedRenewal can overwrite it on the next retry.
+                        manager.Account = JsonSerializer.Deserialize(unsavedRenewal.Json, SerializationContext.Default.XboxAccount);
+                        return manager;
+                    }
                     // Store was encrypted under a key this container cannot reproduce (pre-key-file
                     // build, or a lost key file), or a stopped write left it cut off or empty. Discard and start
                     // fresh - the user must log in again once; afterwards the key travels with the volume.
@@ -957,25 +963,27 @@ namespace XboxPrefill.Handlers
                     return false;
                 }
 
-                XboxAccount? stored;
                 try
                 {
                     string rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
                     string json = TokenStorageEncryption.IsEncrypted(rawContent)
                         ? TokenStorageEncryption.Decrypt(rawContent)
                         : rawContent;
-                    stored = JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount);
+                    XboxAccount? stored = JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount);
+                    if (stored?.RefreshToken != renewal.FileRefreshToken)
+                    {
+                        // Another login replaced the file on disk, so this renewal is no longer the current account.
+                        _unsavedRenewal = null;
+                        return false;
+                    }
+                }
+                catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
+                {
+                    // A damaged file or replaced key holds no newer login; overwrite it with the renewal below.
                 }
                 catch (Exception)
                 {
                     // Keep the renewal for the next try; callers run on a timer or at stop and must not throw or repeat log lines.
-                    return false;
-                }
-
-                if (stored?.RefreshToken != renewal.FileRefreshToken)
-                {
-                    // Another login replaced the file on disk, so this renewal is no longer the current account.
-                    _unsavedRenewal = null;
                     return false;
                 }
 
