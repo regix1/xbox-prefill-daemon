@@ -6,6 +6,9 @@ namespace XboxPrefill
 {
     public static class Program
     {
+        // Held for the process lifetime so SIGTERM stays handled while the runtime exits.
+        private static PosixSignalRegistration? _stopSignal;
+
         public static async Task<int> Main()
         {
             try
@@ -43,7 +46,7 @@ namespace XboxPrefill
                 };
 
                 // Docker stops a container with this signal. Without a handler the process ends at once.
-                using PosixSignalRegistration stopSignal = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+                Interlocked.Exchange(ref _stopSignal, PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
                 {
                     context.Cancel = true;
                     try
@@ -57,7 +60,7 @@ namespace XboxPrefill
 #pragma warning restore AsyncFixer02
                     }
                     catch (ObjectDisposedException) { /* already shutting down */ }
-                });
+                }))?.Dispose();
 
                 // Optional self-shutdown timer. When PREFILL_MAX_LIFETIME_SECONDS is a positive integer the
                 // daemon cancels the host CTS on elapse, which unblocks the daemon's Task.Delay(Infinite) and
