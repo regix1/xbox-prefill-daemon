@@ -37,17 +37,17 @@ public sealed class SavedLoginPreservationTests : IDisposable
                 SavedLoginFileTests.LoadRunOut("replaced-directly-saved"),
                 xbox);
             SavedLoginOutlivesRefusedReadsTests.SaveLogin();
-            Assert.Equal("saved-refresh-token", ReadSavedFileRefreshToken());
+            Assert.Equal("saved-refresh-token", SharedLoginFolderTests.SavedRefreshToken());
 
             clock.Advance(TimeSpan.FromSeconds(60));
-            Assert.Equal("saved-refresh-token", ReadSavedFileRefreshToken());
+            Assert.Equal("saved-refresh-token", SharedLoginFolderTests.SavedRefreshToken());
         }
         finally
         {
             await commands.StopAsync();
         }
 
-        Assert.Equal("saved-refresh-token", ReadSavedFileRefreshToken());
+        Assert.Equal("saved-refresh-token", SharedLoginFolderTests.SavedRefreshToken());
     }
 
     [Theory]
@@ -111,17 +111,5 @@ public sealed class SavedLoginPreservationTests : IDisposable
         Assert.True(migrationFailure is null, $"LoadFromFile failed when encrypting a plain login file failed: {migrationFailure?.GetType().Name}: {migrationFailure?.Message}");
         Assert.Equal("saved-refresh-token", loaded?.Account?.RefreshToken);
         Assert.Equal("saved-gamertag", loaded?.Account?.DisplayName);
-    }
-
-    private static string? ReadSavedFileRefreshToken()
-    {
-        string keyPath = Path.Combine(AppConfig.ConfigDir, "storage.key");
-        if (!File.Exists(AccountPath) || !File.Exists(keyPath))
-        {
-            return null;
-        }
-        string raw = File.ReadAllText(AccountPath).Trim();
-        string json = TokenStorageEncryption.IsEncrypted(raw) ? TokenStorageEncryption.Decrypt(raw) : raw;
-        return JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount)?.RefreshToken;
     }
 }

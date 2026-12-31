@@ -36,7 +36,7 @@ public sealed class LogOutAlwaysFinishesTests : IDisposable
     [Fact]
     public async Task ALogOutFinishesAfterItsClientIsGoneAsync()
     {
-        await using ConnectedDaemon daemon = await StartAsync(SavedAccount());
+        await using ConnectedDaemon daemon = await StartAsync(_xbox.SignedInAccount());
         await StartStuckRunAsync(daemon);
         _ = daemon.SendAsync("logout");
         await ConcurrentPrefillTests.WaitUntilAsync(() => daemon.RunState("stuck") == "canceling");
@@ -58,7 +58,7 @@ public sealed class LogOutAlwaysFinishesTests : IDisposable
     [Fact]
     public async Task ALogOutFinishesAlthoughARunNeverEndsAsync()
     {
-        XboxAccountManager account = SavedAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await using ConnectedDaemon daemon = await StartAsync(account);
         await StartStuckRunAsync(daemon);
 
@@ -82,7 +82,7 @@ public sealed class LogOutAlwaysFinishesTests : IDisposable
     [Fact]
     public async Task ALogOutFinishesAlthoughTheRenewalOfAReadGetsNoAnswerAsync()
     {
-        XboxAccountManager account = SavedAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await using ConnectedDaemon daemon = await StartAsync(account);
         TaskCompletionSource answer = await HoldARenewalAsync(daemon, account);
 
@@ -103,7 +103,7 @@ public sealed class LogOutAlwaysFinishesTests : IDisposable
     {
         if (OperatingSystem.IsWindows()) { return; }
 
-        XboxAccountManager account = SavedAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await using (ConnectedDaemon daemon = await StartAsync(account))
         {
             TaskCompletionSource? answer = left == "held renewal" ? await HoldARenewalAsync(daemon, account) : null;
@@ -141,7 +141,7 @@ public sealed class LogOutAlwaysFinishesTests : IDisposable
     {
         if (OperatingSystem.IsWindows()) { return; }
 
-        XboxAccountManager account = SavedAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         ConnectedDaemon daemon = await StartAsync(account);
         try
         {
@@ -153,10 +153,7 @@ public sealed class LogOutAlwaysFinishesTests : IDisposable
                     break;
                 case "timer" or "stop":
                     SharedLoginFolderTests.RunOut(account);
-                    _xbox.Answering = SavedLoginOutlivesRefusedReadsTests.RefuseFolder;
-                    await Assert.ThrowsAnyAsync<IOException>(() => account.LoginAsync(interactive: false));
-                    _xbox.Answering = null;
-                    SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+                    await _xbox.RenewUnsavedAsync(account);
                     break;
                 case "late refusal":
                     _xbox.RefusedAccess = account.Account.XboxLiveToken;
@@ -201,12 +198,6 @@ public sealed class LogOutAlwaysFinishesTests : IDisposable
             _runStarted.TrySetResult();
             await _runEnds.Task;
         }, _clock));
-
-    private XboxAccountManager SavedAccount()
-    {
-        _xbox.SaveLogin("o", TimeSpan.FromHours(8));
-        return SharedLoginFolderTests.LoadWith(_xbox);
-    }
 
     private async Task StartStuckRunAsync(ConnectedDaemon daemon)
     {

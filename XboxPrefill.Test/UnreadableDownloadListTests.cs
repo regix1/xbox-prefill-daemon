@@ -34,7 +34,7 @@ public sealed class UnreadableDownloadListTests : IDisposable
     {
         if (OperatingSystem.IsWindows()) { return; }
 
-        RefuseTheList();
+        SavedLoginOutlivesRefusedReadsTests.RefuseFile(ListPath);
         using (new XboxManager(AnsiConsole.Console, new DownloadArguments(), new LogoutClearsAccountTests.NeverCalledAuthProvider())) { }
 
         // The chunks go to the cache at port 80, which a test cannot serve; the run finishes its games all the same.
@@ -59,7 +59,7 @@ public sealed class UnreadableDownloadListTests : IDisposable
         if (OperatingSystem.IsWindows()) { return; }
 
         byte[] before = File.ReadAllBytes(ListPath);
-        RefuseTheList();
+        SavedLoginOutlivesRefusedReadsTests.RefuseFile(ListPath);
         var list = new AppInfoHandler(AnsiConsole.Console);
         var finished = new AppInfo { AppId = "G1", BuildVersion = "revision-1" };
 
@@ -73,12 +73,6 @@ public sealed class UnreadableDownloadListTests : IDisposable
         Assert.True(reread.AppIsUpToDate(finished));
         Assert.True(reread.AppIsUpToDate(new AppInfo { AppId = "finished-before", BuildVersion = "1" }));
         Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.tmp"));
-    }
-
-    private static void RefuseTheList()
-    {
-        File.Move(ListPath, ListPath + ".moved");
-        File.CreateSymbolicLink(ListPath, ListPath);
     }
 
     // The link stands for the list, so a daemon that replaced the link replaced the list.

@@ -256,7 +256,7 @@ public sealed class SharedLoginFolderTests : IDisposable
         switch (fault)
         {
             case "full disk":
-                File.CreateSymbolicLink(ReservedPath(1), "/dev/full");
+                File.CreateSymbolicLink(SavedLoginFileTests.ReservedPathOf(1), "/dev/full");
                 break;
             case "read-only folder":
                 File.SetUnixFileMode(AppConfig.ConfigDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
@@ -307,7 +307,7 @@ public sealed class SharedLoginFolderTests : IDisposable
         }
         string? inMemory = account.Account.RefreshToken;
         int sent = _xbox.Sent.Count;
-        File.CreateSymbolicLink(ReservedPath(1), "/dev/full");
+        File.CreateSymbolicLink(SavedLoginFileTests.ReservedPathOf(1), "/dev/full");
 
         await Assert.ThrowsAnyAsync<IOException>(() => account.LoginAsync(interactive: false));
 
@@ -672,7 +672,7 @@ public sealed class SharedLoginFolderTests : IDisposable
         await account.LoginAsync(interactive: false);
     }
 
-    private static void LogOut()
+    internal static void LogOut()
     {
         lock (XboxAccountManager.StoreLock)
         {
@@ -681,10 +681,7 @@ public sealed class SharedLoginFolderTests : IDisposable
         }
     }
 
-    private static FileStream HoldLockFile() => new(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-
-    private static string ReservedPath(long signIn)
-        => (string)typeof(XboxAccountManager).GetField("_reservedPrefix", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)! + signIn + ".reserved";
+    internal static FileStream HoldLockFile() => new(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
     // A login in the file, with access tokens that have run out.
     private XboxAccountManager SaveRunOut(string account)
@@ -795,6 +792,22 @@ public sealed class SharedLoginFolderTests : IDisposable
                 UpdateUhs = account,
                 UpdateExpiresAt = DateTime.UtcNow + lifetime
             }, SerializationContext.Default.XboxAccount));
+        }
+
+        // An account manager with a login from the file whose access tokens are still good.
+        public XboxAccountManager SignedInAccount()
+        {
+            SaveLogin("o", TimeSpan.FromHours(8));
+            return LoadWith(this);
+        }
+
+        // The folder is refused once Microsoft has answered the renewal, so the renewed login stays in memory.
+        public async Task RenewUnsavedAsync(XboxAccountManager session)
+        {
+            Answering = SavedLoginOutlivesRefusedReadsTests.RefuseFolder;
+            await Assert.ThrowsAnyAsync<IOException>(() => session.LoginAsync(interactive: false));
+            Answering = null;
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
         }
 
         // The folder is refused once Microsoft has accepted the sign-in, so its login stays in memory.

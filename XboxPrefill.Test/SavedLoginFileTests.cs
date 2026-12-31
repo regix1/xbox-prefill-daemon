@@ -864,11 +864,7 @@ public sealed class SavedLoginFileTests : IDisposable
             Task attempt = signedOut.LoginAsync();
             await held.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
             bool sawReserved = Directory.GetFiles(AppConfig.ConfigDir, "*.reserved").Length == 1;
-            lock (XboxAccountManager.StoreLock)
-            {
-                File.Delete(AccountPath);
-                XboxAccountManager.ForgetSignIns();
-            }
+            SharedLoginFolderTests.LogOut();
             held.Release.TrySetResult();
             Exception? outcome = await Record.ExceptionAsync(() => attempt.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.IsType<XboxLoginException>(outcome);
@@ -883,7 +879,7 @@ public sealed class SavedLoginFileTests : IDisposable
     private static string ReservedPathOf(XboxAccountManager account)
         => ReservedPathOf((long)SavedLoginOutlivesRefusedReadsTests.PrivateField(account, "_signIn"));
 
-    private static string ReservedPathOf(long signIn)
+    internal static string ReservedPathOf(long signIn)
     {
         string prefix = (string)typeof(XboxAccountManager)
             .GetField("_reservedPrefix", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;

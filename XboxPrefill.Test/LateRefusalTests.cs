@@ -37,7 +37,7 @@ public sealed class LateRefusalTests : IDisposable
     [InlineData("get-cdn-info", HttpStatusCode.Forbidden)]
     public async Task ARefusalOfRenewedTokensKeepsTheDaemonSignedInAsync(string command, HttpStatusCode refusal)
     {
-        XboxAccountManager account = SignedInAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await using ConnectedDaemon daemon = await StartAsync(account);
         await daemon.StartRunAsync("works");
         _xbox.RefusedAccess = Access(command, "o.1.1");
@@ -74,7 +74,7 @@ public sealed class LateRefusalTests : IDisposable
     [Fact]
     public async Task ARefusalAfterTheOtherContainerSignedInKeepsTheDaemonSignedInAsync()
     {
-        XboxAccountManager account = SignedInAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await using ConnectedDaemon daemon = await StartAsync(account);
         await daemon.StartRunAsync("works");
         await SignInInTheOtherContainerAsync("n");
@@ -93,7 +93,7 @@ public sealed class LateRefusalTests : IDisposable
     [Fact]
     public async Task ALateRefusalInARunFailsOnlyThatRunAsync()
     {
-        XboxAccountManager account = SignedInAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await using ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(_xbox, port => ConnectedDaemon.SignedIn(port, account, _xbox,
             (run, cancellationToken) => run.OperationId == "refused"
                 ? throw new XboxLoginException("refused", SharedLoginFolderTests.XboxAccounts.TitleHeader("o.9.9"))
@@ -115,7 +115,7 @@ public sealed class LateRefusalTests : IDisposable
     [Fact]
     public async Task TheLibraryIsAskedForWithTheAccountOfTheLoginThatWasTakenOverAsync()
     {
-        XboxAccountManager account = SignedInAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await using ConnectedDaemon daemon = await StartAsync(account);
         SharedLoginFolderTests.RunOut(account);
         await SignInInTheOtherContainerAsync("n");
@@ -134,7 +134,7 @@ public sealed class LateRefusalTests : IDisposable
     [Fact]
     public async Task AReadThatWaitsWhileALoginIsTakenOverAsksWithOneAccountAsync()
     {
-        XboxAccountManager account = SignedInAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         await SignInInTheOtherContainerAsync("n");
         _xbox.Reads.Clear();
         using var clients = new HttpClientFactory(AnsiConsole.Console, account, _xbox, _xbox);
@@ -163,7 +163,7 @@ public sealed class LateRefusalTests : IDisposable
     [InlineData("refused", false, true)]
     public async Task ALoginTakenOverWithoutAGoodAccessTokenKeepsTheDaemonSignedInAsync(string other, bool renewalRefused, bool clockWasAhead)
     {
-        XboxAccountManager account = SignedInAccount();
+        XboxAccountManager account = _xbox.SignedInAccount();
         if (clockWasAhead)
         {
             SharedLoginFolderTests.RunOut(account);
@@ -286,12 +286,6 @@ public sealed class LateRefusalTests : IDisposable
     private Task<ConnectedDaemon> StartAsync(XboxAccountManager account)
         => ConnectedDaemon.StartAsync(_xbox, port => ConnectedDaemon.SignedIn(port, account, _xbox,
             (_, cancellationToken) => Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken)));
-
-    private XboxAccountManager SignedInAccount()
-    {
-        _xbox.SaveLogin("o", TimeSpan.FromHours(8));
-        return SharedLoginFolderTests.LoadWith(_xbox);
-    }
 
     private async Task SignInInTheOtherContainerAsync(string name)
     {

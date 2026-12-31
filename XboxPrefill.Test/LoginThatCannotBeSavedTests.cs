@@ -313,7 +313,7 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
         await RenewUnsavedAsync();
         await using ConnectedDaemon daemon = await StartAsync();
 
-        using (HoldLockFile())
+        using (SharedLoginFolderTests.HoldLockFile())
         {
             Stopwatch answered = Stopwatch.StartNew();
             Task timer = Task.Run(() => _clock.Advance(TimeSpan.FromSeconds(5)));
@@ -336,7 +336,7 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
         await RenewUnsavedAsync();
         await using ConnectedDaemon daemon = await StartAsync();
         Task released;
-        await using (FileStream held = HoldLockFile())
+        await using (FileStream held = SharedLoginFolderTests.HoldLockFile())
         {
             released = Task.Delay(1000).ContinueWith(_ => held.Dispose(), TaskScheduler.Default);
             await daemon.Commands.StopAsync();
@@ -350,14 +350,8 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
     private async Task RenewUnsavedAsync()
     {
         _xbox.SaveLogin("o", TimeSpan.FromHours(-1));
-        XboxAccountManager account = SharedLoginFolderTests.LoadWith(_xbox);
-        _xbox.Answering = SavedLoginOutlivesRefusedReadsTests.RefuseFolder;
-        await Assert.ThrowsAnyAsync<IOException>(() => account.LoginAsync(interactive: false));
-        _xbox.Answering = null;
-        SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        await _xbox.RenewUnsavedAsync(SharedLoginFolderTests.LoadWith(_xbox));
     }
-
-    private static FileStream HoldLockFile() => new(AccountPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
     // A daemon that is not signed in. A runs asks for the login the way a prefill does.
     private Task<ConnectedDaemon> StartAsync() => ConnectedDaemon.StartAsync(_xbox, port =>
