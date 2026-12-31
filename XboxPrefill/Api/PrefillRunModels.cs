@@ -164,6 +164,19 @@ public class StatusData
     public string? SignInFailure { get; init; }
 
     /// <summary>
+    /// The text the push about the failed sign-in carried, for a client that missed it. Null after a canceled sign-in,
+    /// once the next one starts and after a log out.
+    /// </summary>
+    public string? SignInFailureMessage { get; init; }
+
+    /// <summary>
+    /// Why the login of the signed-in account is only in memory: <c>login-not-saved</c>, or <c>earlier-login-kept</c>
+    /// when the file still holds an earlier login that can return after a restart. Null once it is saved, and while
+    /// nobody is signed in.
+    /// </summary>
+    public string? LoginSaveFailure { get; init; }
+
+    /// <summary>
     /// UTC ISO-8601 expiry of the real login bound (the MSA refresh token, ~90d sliding): the time the refresh
     /// token was issued or last rotated, plus <see cref="Settings.AppConfig.RefreshTokenValidityDays"/>.
     /// Null when not logged in, or when the stored account has no issue time (a file written by an older daemon).

@@ -39,29 +39,24 @@ namespace XboxPrefill.Handlers
                 var timer = Stopwatch.StartNew();
 
                 // Token refresh is authoritative in GetHttpClientAsync — no manual check needed here.
-                var account = _httpClientFactory.AccountManager;
-                var xuid = account.Xuid;
+                HttpClient httpClient = await _httpClientFactory.GetHttpClientAsync(cancellationToken);
+                using var request = new HttpRequestMessage { Method = HttpMethod.Get };
+                // The URL comes after the authorization, because it names the account the authorization belongs to.
+                string? xuid = await _httpClientFactory.AccountManager.AuthorizeAsync(request, false, cancellationToken);
                 if (string.IsNullOrEmpty(xuid))
                 {
-                    throw new XboxLoginException("No Xbox user id available. Login may have failed.");
+                    throw new XboxLoginException("No Xbox user id available. Login may have failed.", request.Headers.Authorization?.ToString());
                 }
 
                 // "titleHistory" adds a per-title lastTimePlayed/visible/canHide block (xbox-webapi-python's
                 // TitlehubProvider models this as recently-played metadata); needed to back the "Recent" preset.
-                var url = $"{AppConfig.TitleHubBaseUrl}/users/xuid({xuid})/titles/titlehistory/decoration/detail,image,productId,gamepass,titleHistory";
-
-                // Refresh the token FIRST, then read the (now-fresh) authorization header.
-                var httpClient = await _httpClientFactory.GetHttpClientAsync(cancellationToken);
-                var freshAccount = _httpClientFactory.AccountManager;
-
-                using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(url));
-                await freshAccount.AuthorizeAsync(request, false, cancellationToken);
+                request.RequestUri = new Uri($"{AppConfig.TitleHubBaseUrl}/users/xuid({xuid})/titles/titlehistory/decoration/detail,image,productId,gamepass,titleHistory");
                 using var permit = run == null ? null : await run.AcquireAsync(cancellationToken);
                 request.Headers.Add("x-xbl-contract-version", "2");
                 request.Headers.Add("Accept-Language", "en-US");
                 using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
-                    throw new XboxLoginException("Xbox account authorization was rejected. Log in again.");
+                    throw new XboxLoginException("Xbox account authorization was rejected. Log in again.", request.Headers.Authorization?.ToString());
                 response.EnsureSuccessStatusCode();
 
                 using var bodyDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -200,9 +195,13 @@ namespace XboxPrefill.Handlers
                     HttpCompletionOption.ResponseHeadersRead,
                     cancellationToken);
                 if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
-                    throw new XboxLoginException("Xbox package authorization was rejected. Log in again.");
+                    throw new XboxLoginException("Xbox package authorization was rejected. Log in again.", request.Headers.Authorization?.ToString());
                 // A 403 can be about this one game, so it fails this game and the command decides after its last one.
-                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden) requests.Forbidden++;
+                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                {
+                    requests.Forbidden++;
+                    requests.RefusedAccessToken = request.Headers.Authorization?.ToString();
+                }
                 response.EnsureSuccessStatusCode();
 
                 using var bodyDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

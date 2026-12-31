@@ -216,10 +216,13 @@ public sealed class LateLoginSaveTests : IDisposable
                 logoutCancel.Token);
             await prefillCanceled.Task.WaitAsync(_limit);
 
+            // The client that asked is gone, and the log out goes on to its end all the same.
             await logoutCancel.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => logout.WaitAsync(_limit));
+            Assert.False(logout.IsCompleted, "The log out ended while the renewal was still held.");
 
             microsoft.Release.TrySetResult();
+            CommandResponse loggedOut = await logout.WaitAsync(_limit);
+            Assert.True(loggedOut.Success, loggedOut.Error);
             await ConcurrentPrefillTests.WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
 
             Assert.False(File.Exists(AppConfig.AccountSettingsStorePath), "The late renewal wrote the login file back after logout.");

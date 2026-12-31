@@ -23,12 +23,46 @@ namespace XboxPrefill.Handlers
         // lock taken: sign-ins save while they hold their own locks, so waiting for another lock under it could hang.
         internal static readonly object StoreLock = new();
 
-        // A renewed login whose save failed, as the text for the file. The refresh token still in the file is spent, so
-        // the next account manager that finds that token there continues with this login.
-        private static (string FileRefreshToken, string RefreshToken, string Json, long SignIn)? _unsavedRenewal;
+        // The values of LoginSaveFailure. With the second one the file still holds the login of another account.
+        internal const string LoginNotSavedCode = "login-not-saved";
+        internal const string EarlierLoginKeptCode = "earlier-login-kept";
+
+        /// <summary>How long after each failed save the next one is tried. The last delay repeats.</summary>
+        internal static readonly IReadOnlyList<TimeSpan> SaveRetryDelays =
+        [
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(60)
+        ];
+
+        // A login whose save failed, as the text for the file. FileRefreshToken is what the file held then: a refresh
+        // token, the text of a damaged file, or null without a file. SaveFailure is null for a renewal: the refresh token
+        // still in the file is spent, so the next account manager that finds that token there continues with this login.
+        // A new sign-in has a code there, and counts whatever the file holds. FileHoldsLogin and FileXuid tell the next
+        // account manager whose login stays when it cannot read the file.
+        private static (string? FileRefreshToken, bool FileHoldsLogin, string? FileXuid, string? RefreshToken, string Json, long SignIn, string? SaveFailure)? _unsavedRenewal;
+
+        // What the login file held when this account manager last read or wrote it. The account id is a copy, because a
+        // sign-in changes the account object in place.
+        private (string? Held, bool HoldsLogin, string? Xuid) _lastRead;
+
+        // True when the clock is so far ahead that the tokens in memory looked run out as soon as they were made. Their
+        // refusal counts then: the next renewal would bring tokens that look the same, so it could never decide.
+        private bool _newTokensLookRunOut;
+
+        // Names the reserved files of this process, so that no other container writes into them. Not readonly, because a
+        // test that plays two containers in one process gives each its own.
+        private static string _reservedPrefix = AppConfig.AccountSettingsStorePath + "." + Guid.NewGuid().ToString("N") + ".";
+
+        // How long a save waits for the lock file, and a refused renewal for the login another container is saving. Only
+        // a test sets it.
+        internal static TimeSpan LoginFileLockWait { get; set; } = TimeSpan.FromSeconds(2);
+
+        // Only a test sets it: runs when the new file is written and has not replaced the login file yet.
+        internal static Action? BeforeReplace { get; set; }
 
         // Account managers and log outs are numbered in the order they come. A login is saved only while neither a log
-        // out nor the login of a newer account manager came after it. A cancel changes none of these numbers.
+        // out nor the sign-in of a newer account manager came after it. Only a new sign-in counts there: a renewal of a
+        // newer account manager must not shut out an earlier one, whose own renewal Microsoft can still answer. A cancel
+        // changes none of these numbers.
         private static long _lastSignIn;
         private static long _lastSaved;
         private static long _lastLogOut;
@@ -75,16 +109,32 @@ namespace XboxPrefill.Handlers
         /// Drops the XSTS tokens after Xbox Live rejected them, in memory and in the store file, so the next login
         /// cannot reuse them before their stored expiry. The refresh token stays, so that login mints new ones.
         /// </summary>
-        public void ExpireTokens()
+        /// <param name="refusedAccessToken">The whole authorization header of the refused request, or null when it is not known.</param>
+        /// <returns>
+        /// True when the sign-in is lost. False when the refused token was renewed meanwhile or had run out anyway, or when
+        /// another container saved a newer login, which this account manager goes on with.
+        /// </returns>
+        public bool ExpireTokens(string? refusedAccessToken = null)
         {
             _loginLock.Wait();
             try
             {
-                if (Account == null) return;
-                Account.XboxLiveToken = null;
-                Account.UpdateToken = null;
+                if (Account == null) return true;
+                // A request can go out with the run out tokens of a login that was taken over a moment before. Its refusal
+                // says nothing about that login: the next request renews it, and a refused renewal ends the sign-in.
+                if (refusedAccessToken != null
+                    && ((refusedAccessToken != TitleHubAuthorizationHeader && refusedAccessToken != UpdateAuthorizationHeader)
+                        || (TokensAreExpired() && !_newTokensLookRunOut)))
+                {
+                    return false;
+                }
+                if (AdoptStoredLogin(out _)) return false;
+                XboxAccount refused = Account;
+                refused.XboxLiveToken = null;
+                refused.UpdateToken = null;
                 // Keep this expired copy in memory if the write fails so the next load does not reuse the file's tokens.
-                Save(Account.RefreshToken);
+                Save(refused.RefreshToken);
+                return ReferenceEquals(Account, refused);
             }
             finally { _loginLock.Release(); }
         }
@@ -139,7 +189,12 @@ namespace XboxPrefill.Handlers
             lock (_signer) { return _signer.Sign(method, path, authorization, body); }
         }
 
-        public async Task AuthorizeAsync(HttpRequestMessage request, bool package, CancellationToken cancellationToken)
+        /// <summary>Adds the authorization of the current login, and the signature that a package request needs.</summary>
+        /// <returns>
+        /// The user id of the account the authorization belongs to, or null. Taken in the same look, because the login of
+        /// another account can be taken over at any time.
+        /// </returns>
+        public async Task<string?> AuthorizeAsync(HttpRequestMessage request, bool package, CancellationToken cancellationToken)
         {
             await _loginLock.WaitAsync(cancellationToken);
             try
@@ -152,6 +207,7 @@ namespace XboxPrefill.Handlers
                     EnsureSigner();
                     request.Headers.Add("Signature", Sign("GET", request.RequestUri!.PathAndQuery, authorization, Array.Empty<byte>()));
                 }
+                return Account.Xuid;
             }
             finally { _loginLock.Release(); }
         }
@@ -182,8 +238,9 @@ namespace XboxPrefill.Handlers
             await _loginLock.WaitAsync(cancellationToken);
             try
             {
-                // Re-check after acquiring the lock — a concurrent caller may have already refreshed.
-                if (!TokensAreExpired())
+                // Re-check after acquiring the lock — a concurrent caller may have already refreshed, or another container
+                // saved a newer login.
+                if (!TokensAreExpired() || (AdoptStoredLogin(out _) && !TokensAreExpired()))
                 {
                     _ansiConsole.LogMarkupLine("Reusing existing Xbox auth session...");
                     if (Account != null && string.IsNullOrWhiteSpace(Account.DisplayName))
@@ -194,7 +251,7 @@ namespace XboxPrefill.Handlers
                             Account.DisplayName = gamertag;
                             try
                             {
-                                Save();
+                                Save(Account.RefreshToken);
                             }
                             catch (Exception ex) when (ex is not XboxLoginException)
                             {
@@ -203,90 +260,104 @@ namespace XboxPrefill.Handlers
                             }
                         }
                     }
-                    return;
+                    // The save can have found a newer login of another container whose tokens have run out.
+                    if (!TokensAreExpired()) return;
                 }
 
-                var previousXuid = Account?.Xuid;
                 EnsureSigner();
-                string accessToken = null;
-                // The refresh token that a renewal of the saved login spent. Null when this login is no renewal.
-                string? sentRefreshToken = null;
-                FileStream? reserved = null;
-                try
+                string? codeReason = null;
+                // Each pass renews one saved login. A newer one that another container saved meanwhile is taken over, and
+                // gets a pass of its own when its tokens have run out too.
+                while (Account?.RefreshToken != null)
                 {
-                    if (Account?.RefreshToken != null)
-                    {
-                        _ansiConsole.LogMarkupLine("Refreshing Xbox access token...");
-                        string savedRefreshToken = Account.RefreshToken;
-                        reserved = ReserveStore();
-                        if (await TryRefreshAccessTokenAsync(savedRefreshToken, cancellationToken))
-                        {
-                            accessToken = _pendingAccessToken;
-                            _pendingAccessToken = null;
-                            sentRefreshToken = savedRefreshToken;
-                        }
-                        else if (reserved != null)
-                        {
-                            await reserved.DisposeAsync();
-                            if (File.Exists(reserved.Name)) { File.Delete(reserved.Name); }
-                            reserved = null;
-                        }
-                    }
-
-                    // Fresh device-code login if there was no refresh token or the refresh failed. Headless callers
-                    // (interactive == false) must not dangle on a device-code prompt nobody can answer — fail loudly
-                    // so the orchestrator surfaces a clear "re-login required" instead of hanging.
-                    if (accessToken == null && !interactive)
-                    {
-                        throw new XboxLoginException(
-                            "Xbox re-login required: the saved Microsoft refresh token is expired or invalid. Log in again.");
-                    }
-
-                    bool refreshed = accessToken != null;
-                    accessToken ??= await DeviceCodeLoginAsync(reasonCode: null, cancellationToken);
-
+                    // Looked at again for each request: a file can have come since the last look, or gone.
+                    if (AdoptStoredLogin(out bool noFile) && !TokensAreExpired()) return;
+                    XboxAccount saved = Account;
+                    string sentRefreshToken = saved.RefreshToken;
+                    string? previousXuid = saved.Xuid;
+                    _ansiConsole.LogMarkupLine("Refreshing Xbox access token...");
+                    bool onlyInMemory;
+                    // Without a file another container signed out, so no file can keep the spent login either.
+                    lock (StoreLock) { onlyInMemory = noFile || _unsavedRenewal?.RefreshToken == sentRefreshToken; }
+                    bool renewed;
+                    XboxLoginException? refusal = null;
+                    await using FileStream? reserved = ReserveStore(required: !onlyInMemory);
                     try
                     {
-                        try
+                        renewed = await TryRefreshAccessTokenAsync(sentRefreshToken, cancellationToken);
+                        if (renewed)
                         {
-                            await MintXstsTokensAsync(accessToken, cancellationToken);
+                            string accessToken = _pendingAccessToken;
+                            _pendingAccessToken = null;
+                            try
+                            {
+                                await MintXstsTokensAsync(accessToken, cancellationToken);
+                                await SetGamertagAsync(previousXuid, cancellationToken);
+                            }
+                            catch (XboxLoginException ex)
+                            {
+                                refusal = ex;
+                            }
+                            finally
+                            {
+                                // Microsoft may have replaced the saved refresh token, so the new one is kept when a later step fails.
+                                try
+                                {
+                                    Save(sentRefreshToken, reserved);
+                                }
+                                catch (Exception ex) when (onlyInMemory && ex is not XboxLoginException)
+                                {
+                                    // The login was only in memory before, and stays there with its new token.
+                                    FileLogger.LogExceptionNoStackTrace("The renewed Xbox login could not be saved", ex);
+                                }
+                            }
                         }
-                        catch (XboxLoginException ex) when (refreshed && interactive)
+                        else
                         {
-                            // Xbox refuses the saved account, and a refresh would bring back the same one at every sign-in,
-                            // so only a new code can sign in. The saved login stays stored until that code is accepted.
-                            _ansiConsole.LogMarkupLine($"{ex.Message} Asking for a new sign-in code...");
-                            // Before the save: when it fails, the catch below must not save the same login once more.
-                            refreshed = false;
-                            FileStream? renewalStore = reserved;
-                            reserved = null;
-                            Save(sentRefreshToken, renewalStore);
-                            sentRefreshToken = null;
-                            accessToken = await DeviceCodeLoginAsync("account-refused", cancellationToken);
-                            await MintXstsTokensAsync(accessToken, cancellationToken);
+                            // Another container can have used the token, and saves its new login a moment later.
+                            await AdoptLateLoginAsync(cancellationToken);
                         }
-                        await SetGamertagAsync(previousXuid, cancellationToken);
                     }
-                    catch when (refreshed)
+                    finally
                     {
-                        // Microsoft may have replaced the saved refresh token, so the new one is kept when a later step fails.
-                        FileStream? renewalStore = reserved;
-                        reserved = null;
-                        Save(sentRefreshToken, renewalStore);
-                        throw;
+                        if (reserved != null)
+                        {
+                            await reserved.DisposeAsync();
+                            DeleteReserved(reserved.Name);
+                        }
                     }
-                    FileStream? finalStore = reserved;
-                    reserved = null;
-                    Save(sentRefreshToken, finalStore);
+
+                    if (!ReferenceEquals(Account, saved))
+                    {
+                        if (!TokensAreExpired()) return;
+                        continue;
+                    }
+                    if (renewed && refusal == null) return;
+                    if (refusal != null)
+                    {
+                        if (!interactive) throw refusal;
+                        // Xbox refuses the saved account, and a refresh would bring back the same one at every sign-in,
+                        // so only a new code can sign in. The saved login stays stored until that code is accepted.
+                        _ansiConsole.LogMarkupLine($"{refusal.Message} Asking for a new sign-in code...");
+                        codeReason = "account-refused";
+                    }
+                    break;
                 }
-                finally
+
+                // Fresh device-code login if there was no refresh token or the refresh failed. Headless callers
+                // (interactive == false) must not dangle on a device-code prompt nobody can answer — fail loudly
+                // so the orchestrator surfaces a clear "re-login required" instead of hanging.
+                if (!interactive)
                 {
-                    if (reserved != null)
-                    {
-                        await reserved.DisposeAsync();
-                        if (File.Exists(reserved.Name)) { File.Delete(reserved.Name); }
-                    }
+                    throw new XboxLoginException(
+                        "Xbox re-login required: the saved Microsoft refresh token is expired or invalid. Log in again.");
                 }
+
+                string? earlierXuid = Account?.Xuid;
+                string codeAccessToken = await DeviceCodeLoginAsync(codeReason, cancellationToken);
+                await MintXstsTokensAsync(codeAccessToken, cancellationToken);
+                await SetGamertagAsync(earlierXuid, cancellationToken);
+                Save();
             }
             finally
             {
@@ -310,36 +381,41 @@ namespace XboxPrefill.Handlers
             await _loginLock.WaitAsync(cancellationToken);
             try
             {
-                int canceledByStop = 0;
-                // Decide the cancellation source when the sign-in token fires: a stop cancels stopToken before
-                // the linked sign-in token, while a user cancel leaves stopToken uncanceled even if a stop follows
-                // during the renewal's 5-second grace period.
-                using CancellationTokenRegistration cancelKind = cancellationToken.Register(
-                    () => Interlocked.CompareExchange(ref canceledByStop, stopToken.IsCancellationRequested ? 1 : 2, 0));
+                bool stopped = false;
+                // The requests get a token of their own, so none of them can end before it is settled who ended this
+                // sign-in: a stop cancels stopToken before the linked sign-in token, while a person's cancel leaves
+                // stopToken uncanceled even if a stop follows during the renewal's 5-second grace period.
+                using var requestEnd = new CancellationTokenSource();
+                using CancellationTokenRegistration signInEnd = cancellationToken.Register(() =>
+                {
+                    stopped = stopToken.IsCancellationRequested;
+#pragma warning disable AsyncFixer02 // CancellationToken.Register callbacks cannot await asynchronous cancellation.
+                    requestEnd.Cancel();
+#pragma warning restore AsyncFixer02
+                });
 
-                FileStream? reserved = ReserveStore();
+                await using FileStream? reserved = ReserveStore(required: false);
                 try
                 {
-                    var previousXuid = Account?.Xuid;
-                    Account ??= new XboxAccount();
-                    Account.RefreshToken = refreshToken;
-                    // The imported token's true issue time is unknown to us, so stamp now. This is conservative:
-                    // the reported AuthExpiryUtc (now + 90d) may slightly overstate the real expiry, never understate
-                    // it less than the remaining life — re-import resets it. A rolling refresh below re-stamps it.
-                    Account.RefreshTokenIssuedUtc = DateTime.UtcNow;
-
-                    // Prefer the caller-supplied device key so the device identity matches what the orchestrator
-                    // expects; otherwise EnsureSigner generates and persists a fresh one.
-                    if (!string.IsNullOrEmpty(deviceKeyPkcs8))
+                    // Starts from an empty account, so that a stop before the new tokens arrive cannot save the new
+                    // refresh token beside the tokens and the name of the earlier account.
+                    XboxAccount? earlier = Account;
+                    Account = new XboxAccount
                     {
-                        Account.DeviceKeyPkcs8 = deviceKeyPkcs8;
-                        _signer = XblRequestSigner.FromPkcs8Base64(deviceKeyPkcs8);
-                    }
-
+                        RefreshToken = refreshToken,
+                        // The imported token's true issue time is unknown to us, so stamp now. This is conservative:
+                        // the reported AuthExpiryUtc (now + 90d) may slightly overstate the real expiry, never understate
+                        // it less than the remaining life — re-import resets it. A rolling refresh below re-stamps it.
+                        RefreshTokenIssuedUtc = DateTime.UtcNow,
+                        // Prefer the caller-supplied device key so the device identity matches what the orchestrator
+                        // expects; otherwise EnsureSigner generates and persists a fresh one.
+                        DeviceKeyPkcs8 = string.IsNullOrEmpty(deviceKeyPkcs8) ? null : deviceKeyPkcs8
+                    };
+                    _signer = null;
                     EnsureSigner();
 
                     _ansiConsole.LogMarkupLine("Refreshing Xbox access token from imported credentials...");
-                    if (!await TryRefreshAccessTokenAsync(refreshToken, cancellationToken))
+                    if (!await TryRefreshAccessTokenAsync(refreshToken, requestEnd.Token))
                     {
                         // Non-interactive path: never fall back to device-code. Fail loudly instead.
                         throw new XboxLoginException("The imported MSA refresh token was rejected. Re-import a valid refresh token.");
@@ -350,27 +426,28 @@ namespace XboxPrefill.Handlers
 
                     try
                     {
-                        await MintXstsTokensAsync(accessToken, cancellationToken);
-                        await SetGamertagAsync(previousXuid, cancellationToken);
+                        await MintXstsTokensAsync(accessToken, requestEnd.Token);
+                        // The name of the same account stays when the lookup fails.
+                        Account.DisplayName = earlier?.DisplayName;
+                        await SetGamertagAsync(earlier?.Xuid, requestEnd.Token);
                     }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && Volatile.Read(ref canceledByStop) == 1)
+                    // A refused account and a sign-in a person canceled leave the earlier login in the file. requestEnd is
+                    // asked first: stopped is final once it is canceled.
+                    catch (Exception ex) when (ex is not XboxLoginException && (!requestEnd.IsCancellationRequested || stopped))
                     {
-                        // Microsoft may have replaced the refresh token before the daemon stopped, so keep it.
-                        FileStream? stopStore = reserved;
-                        reserved = null;
-                        Save(reserved: stopStore);
+                        // Microsoft may have replaced the refresh token before the daemon stopped or a later step failed,
+                        // so keep it.
+                        Save(reserved: reserved);
                         throw;
                     }
-                    FileStream? finalStore = reserved;
-                    reserved = null;
-                    Save(reserved: finalStore);
+                    Save(reserved: reserved);
                 }
                 finally
                 {
                     if (reserved != null)
                     {
                         await reserved.DisposeAsync();
-                        if (File.Exists(reserved.Name)) { File.Delete(reserved.Name); }
+                        DeleteReserved(reserved.Name);
                     }
                 }
             }
@@ -606,6 +683,7 @@ namespace XboxPrefill.Handlers
             Account.UpdateUhs = updateClaims?.Uhs;
             Account.UpdateExpiresAt = updateXsts.NotAfter;
             Account.Xuid = titleClaims?.Xid;
+            _newTokensLookRunOut = TokensAreExpired();
         }
 
         private async Task SetGamertagAsync(string? previousXuid, CancellationToken cancellationToken)
@@ -692,7 +770,7 @@ namespace XboxPrefill.Handlers
             var result = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.XblAuthResponse, cancellationToken);
             if (result?.Token == null)
             {
-                throw new XboxLoginException("Failed to obtain the Xbox user token.");
+                throw new HttpRequestException("Failed to obtain the Xbox user token.");
             }
             return result.Token;
         }
@@ -725,7 +803,7 @@ namespace XboxPrefill.Handlers
             var result = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.XblAuthResponse, cancellationToken);
             if (result?.Token == null)
             {
-                throw new XboxLoginException("Failed to obtain the Xbox device token.");
+                throw new HttpRequestException("Failed to obtain the Xbox device token.");
             }
             return result.Token;
         }
@@ -760,7 +838,7 @@ namespace XboxPrefill.Handlers
             var result = await JsonSerializer.DeserializeAsync(stream, SerializationContext.Default.XstsTokenResponse, cancellationToken);
             if (result?.Token == null)
             {
-                throw new XboxLoginException($"Failed to obtain the XSTS token for {relyingParty}.");
+                throw new HttpRequestException($"Failed to obtain the XSTS token for {relyingParty}.");
             }
             return result;
         }
@@ -812,142 +890,337 @@ namespace XboxPrefill.Handlers
 
             lock (StoreLock)
             {
-                string rawContent;
+                (string? Held, XboxAccount? Login, string? Content) store;
                 try
                 {
-                    rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
-                }
-                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-                {
-                    // Only a missing file means that no login is saved. Any other error is thrown, because the next
-                    // sign-in would be saved over the login that could not be read.
-                    return manager;
+                    store = ReadStore();
+                    manager._lastRead = (store.Held, store.Login != null, store.Login?.Xuid);
                 }
                 catch (Exception ex)
                 {
-                    throw new LoginFileUnreadableException(ex);
+                    // Only a missing file means that no login is saved. Any other error is thrown, because the next
+                    // sign-in would be saved over the login that could not be read. A sign-in that is only in memory
+                    // counts without the file, and has kept what the file held.
+                    if (_unsavedRenewal is not { SaveFailure: not null } signIn) { throw new LoginFileUnreadableException(ex); }
+                    store = (signIn.FileRefreshToken, null, null);
+                    manager._lastRead = (signIn.FileRefreshToken, signIn.FileHoldsLogin, signIn.FileXuid);
                 }
 
-                try
+                if (store.Login != null && !TokenStorageEncryption.IsEncrypted(store.Content))
                 {
-                    if (TokenStorageEncryption.IsEncrypted(rawContent))
-                    {
-                        string json;
-                        try
-                        {
-                            json = TokenStorageEncryption.Decrypt(rawContent);
-                        }
-                        catch (Exception ex) when (ex is not (CryptographicException or FormatException))
-                        {
-                            // The key file could not be read, which says nothing about the login.
-                            throw new LoginFileUnreadableException(ex);
-                        }
-                        manager.Account = JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount);
-                    }
-                    else
-                    {
-                        ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
-                        manager.Account = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.XboxAccount);
-                        // Not a new login, so it does not count as one that was saved.
-                        if (manager.Account != null)
-                        {
-                            try
-                            {
-                                WriteStore(JsonSerializer.Serialize(manager.Account, SerializationContext.Default.XboxAccount));
-                            }
-                            catch (Exception ex)
-                            {
-                                ansiConsole.LogMarkupLine(
-                                    $"Could not save migrated account credentials ({ex.GetType().Name}); continuing with the login in memory.");
-                            }
-                        }
-                    }
-                }
-                catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
-                {
-                    if (_unsavedRenewal is { } unsavedRenewal)
-                    {
-                        // Keep the damaged file so SaveUnsavedRenewal can overwrite it on the next retry.
-                        manager.Account = JsonSerializer.Deserialize(unsavedRenewal.Json, SerializationContext.Default.XboxAccount);
-                        return manager;
-                    }
-                    // Store was encrypted under a key this container cannot reproduce (pre-key-file
-                    // build, or a lost key file), or a stopped write left it cut off or empty. Discard and start
-                    // fresh - the user must log in again once; afterwards the key travels with the volume.
-                    ansiConsole.LogMarkupLine("Stored Xbox credentials could not be decrypted; discarded stale token store, please log in again.");
+                    ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
+                    // Not a new login, so it does not count as one that was saved.
                     try
                     {
-                        File.Delete(AppConfig.AccountSettingsStorePath);
+                        using FileStream lockFile = LockLoginFile(wait: true);
+                        WriteStore(JsonSerializer.Serialize(store.Login, SerializationContext.Default.XboxAccount),
+                            mayReplace: () => ReadStore().Content == store.Content);
                     }
-                    catch (Exception)
+                    catch (Exception ex)
                     {
-                        // Deletion is best-effort; a fresh Save() overwrites it anyway.
+                        ansiConsole.LogMarkupLine(
+                            $"Could not save migrated account credentials ({ex.GetType().Name}); continuing with the login in memory.");
                     }
                 }
 
-                // Any other token in the file belongs to a login that was saved later, and no file means signed out.
-                if (_unsavedRenewal is { } renewal && renewal.FileRefreshToken == manager.Account?.RefreshToken)
+                manager.Account = CurrentLogin(store);
+                if (manager.Account == null && store.Content != null)
                 {
-                    manager.Account = JsonSerializer.Deserialize(renewal.Json, SerializationContext.Default.XboxAccount);
+                    // Store was encrypted under a key this container cannot reproduce (pre-key-file
+                    // build, or a lost key file), or a stopped write left it cut off or empty. The file stays, and the
+                    // next save overwrites it - the user must log in again once; afterwards the key travels with the volume.
+                    ansiConsole.LogMarkupLine("Stored Xbox credentials could not be decrypted; please log in again.");
                 }
             }
 
             return manager;
         }
 
-        /// <param name="sentRefreshToken">
-        /// The refresh token the file still holds when the save fails (the token that was renewed, or the refused token
-        /// being marked expired). Null for a sign-in that must not stay in memory after a failed save.
-        /// </param>
-        private void Save(string? sentRefreshToken = null, FileStream? reserved = null)
+        /// <summary>
+        /// Reads the login file. Held is the refresh token of its login, the text of a damaged file, or null without a
+        /// file. A damaged file stays, because the next save would take a missing one for a log out. Throws when the
+        /// file or its key cannot be read, which says nothing about the login.
+        /// </summary>
+        private static (string? Held, XboxAccount? Login, string? Content) ReadStore()
         {
-            bool passed = false;
+            string text;
             try
             {
-                if (_save != null) { _save(); return; }
-                if (Account == null)
-                {
-                    return;
-                }
+                text = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return (null, null, null);
+            }
 
-                string json = JsonSerializer.Serialize(Account, SerializationContext.Default.XboxAccount);
-                lock (StoreLock)
+            XboxAccount? login = null;
+            try
+            {
+                string json = TokenStorageEncryption.IsEncrypted(text) ? TokenStorageEncryption.Decrypt(text) : text;
+                login = JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount);
+            }
+            catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
+            {
+                // Damaged: the text is all there is to compare.
+            }
+            return (login?.RefreshToken ?? text, login, text);
+        }
+
+        /// <summary>
+        /// True when the file is damaged or still holds what it held when <paramref name="held"/> was read. A file that
+        /// was damaged then and can be read now is the same one when its text is.
+        /// </summary>
+        private static bool MayReplace((string? Held, XboxAccount? Login, string? Content) store, string? held)
+            => store.Held == held || (store.Content != null && (store.Login == null || store.Content == held));
+
+        /// <summary>The login that counts for a file that was just read. The caller holds <see cref="StoreLock"/>.</summary>
+        private static XboxAccount? CurrentLogin((string? Held, XboxAccount? Login, string? Content) store)
+        {
+            // Any other token in the file belongs to a login that was saved later, and no file means signed out.
+            if (_unsavedRenewal is { } unsaved
+                && (unsaved.SaveFailure != null || (store.Content != null && MayReplace(store, unsaved.FileRefreshToken))))
+            {
+                return JsonSerializer.Deserialize(unsaved.Json, SerializationContext.Default.XboxAccount);
+            }
+            return store.Login;
+        }
+
+        /// <summary>
+        /// True when a log out or a newer sign-in of this process came after this account manager. The caller holds
+        /// <see cref="StoreLock"/>.
+        /// </summary>
+        private bool IsOvertaken()
+            => _signIn < _lastLogOut || _signIn < _lastSaved
+                || (_unsavedRenewal is { SaveFailure: not null } signIn && _signIn < signIn.SignIn);
+
+        /// <summary>
+        /// Goes on with the login in the file when it is another one than the one in memory. True when it did. The
+        /// caller holds the login lock.
+        /// </summary>
+        /// <param name="noFile">
+        /// True when there is no login file. False for a damaged one, whose login can be read again once its key is back,
+        /// and for one that could not be read.
+        /// </param>
+        private bool AdoptStoredLogin(out bool noFile)
+        {
+            noFile = false;
+            if (_save != null) { return false; }
+            lock (StoreLock)
+            {
+                if (Account == null || IsOvertaken()) { return false; }
+                (string? Held, XboxAccount? Login, string? Content) store;
+                try
                 {
-                    if (_signIn < _lastLogOut || _signIn < _lastSaved) throw new XboxLoginException("Account changed during authentication.");
-                    passed = true;
+                    store = ReadStore();
+                }
+                catch (Exception)
+                {
+                    // Not readable this time, which says nothing about the login in memory.
+                    return false;
+                }
+                _lastRead = (store.Held, store.Login != null, store.Login?.Xuid);
+                noFile = store.Content == null;
+                XboxAccount? current = CurrentLogin(store);
+                if (current == null || current.RefreshToken == Account.RefreshToken) { return false; }
+                Account = current;
+                _newTokensLookRunOut = false;
+                // The device key belongs to the login.
+                _signer = null;
+                EnsureSigner();
+                return true;
+            }
+        }
+
+        /// <summary>Looks for a newer login in the file for as long as another container may take to save it.</summary>
+        private async Task AdoptLateLoginAsync(CancellationToken cancellationToken)
+        {
+            Stopwatch waited = Stopwatch.StartNew();
+            while (!AdoptStoredLogin(out _) && waited.Elapsed < LoginFileLockWait)
+            {
+                await Task.Delay(100, cancellationToken);
+            }
+        }
+
+        /// <summary>
+        /// Opens the lock file beside the login file, which one process at a time can do, and never deletes it. With
+        /// <paramref name="wait"/> it waits for another process that holds the file; every other error of the open is
+        /// thrown at once. It gets no owner-only rights, because a container with another user must be able to open it.
+        /// </summary>
+        private static FileStream LockLoginFile(bool wait)
+        {
+            const int HeldByAnotherProcess = 11; // EAGAIN, the only error of the open that ends by itself.
+            string path = AppConfig.AccountSettingsStorePath + ".lock";
+            Stopwatch waited = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
                     try
                     {
-                        WriteStore(json, reserved);
+                        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                     }
-                    catch when (sentRefreshToken != null)
+                    catch (UnauthorizedAccessException) when (File.Exists(path))
                     {
-                        // The token sent was itself never saved when an earlier save failed too; the file holds the one before.
-                        string fileRefreshToken = _unsavedRenewal is { } earlier && earlier.RefreshToken == sentRefreshToken
-                            ? earlier.FileRefreshToken
-                            : sentRefreshToken;
-                        _unsavedRenewal = (fileRefreshToken, Account.RefreshToken, json, _signIn);
-                        throw;
+                        // Made by a container with another user. A handle that only reads holds the lock as well.
+                        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
                     }
-                    _unsavedRenewal = null;
-                    _lastSaved = _signIn;
                 }
-            }
-            finally
-            {
-                if (!passed && reserved != null)
+                catch (IOException ex) when (wait && ex.HResult == HeldByAnotherProcess && waited.Elapsed < LoginFileLockWait)
                 {
-                    reserved.Dispose();
-                    if (File.Exists(reserved.Name)) { File.Delete(reserved.Name); }
+                    Thread.Sleep(20);
                 }
             }
         }
 
         /// <summary>
-        /// Writes a renewed login whose earlier save failed. Writes only while the store file still holds the token
-        /// that was renewed, so it never recreates a signed-out file or replaces a newer login, and keeps the login in
-        /// memory when reading or writing fails.
+        /// The lock file for a new sign-in or a log out. Both count more than a renewal of another container, so they go
+        /// on without it: null when it cannot be had.
         /// </summary>
-        internal static bool SaveUnsavedRenewal()
+        internal static FileStream? TryLockLoginFile()
+        {
+            try
+            {
+                return LockLoginFile(wait: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Saves the login in memory, or goes on with the one another container saved meanwhile.
+        /// </summary>
+        /// <param name="sentRefreshToken">
+        /// The refresh token this login was renewed from, or its own when only something else about it changed. Null for a
+        /// new sign-in, which replaces the file whatever it holds and stays in memory when it cannot be saved.
+        /// </param>
+        /// <param name="reserved">Open reservation to overwrite and move over the login file, or null. The caller closes it.</param>
+        private void Save(string? sentRefreshToken = null, FileStream? reserved = null)
+        {
+            if (_save != null) { _save(); return; }
+            if (Account == null)
+            {
+                return;
+            }
+
+            string json = JsonSerializer.Serialize(Account, SerializationContext.Default.XboxAccount);
+            lock (StoreLock)
+            {
+                if (IsOvertaken()) throw new XboxLoginException("Account changed during authentication.");
+                if (sentRefreshToken == null)
+                {
+                    SaveSignIn(json, reserved);
+                    return;
+                }
+
+                // The token sent was itself never saved when an earlier save failed too; the file holds the one before.
+                // The number stays the one of that sign-in: with its own, this account manager would shut out the one
+                // before it, whose renewal of the same login Microsoft can still answer.
+                (string? fileRefreshToken, bool fileHoldsLogin, string? fileXuid, string? saveFailure, long signIn) =
+                    _unsavedRenewal is { } earlier && earlier.RefreshToken == sentRefreshToken
+                        ? (earlier.FileRefreshToken, earlier.FileHoldsLogin, earlier.FileXuid, earlier.SaveFailure, earlier.SignIn)
+                        : (sentRefreshToken, true, Account.Xuid, null, 0);
+                (string? Held, XboxAccount? Login, string? Content) store = default;
+                bool replaced;
+                try
+                {
+                    using FileStream lockFile = LockLoginFile(wait: true);
+                    replaced = WriteStore(json, reserved, () => MayReplace(store = ReadStore(), fileRefreshToken));
+                }
+                catch
+                {
+                    _unsavedRenewal = (fileRefreshToken, fileHoldsLogin, fileXuid, Account.RefreshToken, json, signIn, saveFailure);
+                    throw;
+                }
+
+                if (!replaced && saveFailure != null)
+                {
+                    // The file holds another login, and the sign-in of this process still counts.
+                    _unsavedRenewal = (fileRefreshToken, store.Login != null, store.Login?.Xuid, Account.RefreshToken, json, signIn, saveFailure);
+                    return;
+                }
+                _unsavedRenewal = null;
+                if (replaced)
+                {
+                    CountAsSaved(signIn);
+                    _lastRead = (Account.RefreshToken, true, Account.Xuid);
+                    return;
+                }
+                // Without a file somebody signed out, and this login stays in memory only.
+                AdoptStoredLogin(out _);
+            }
+        }
+
+        /// <summary>
+        /// Saves a new sign-in, or keeps it in memory with the reason: Microsoft accepted it, so a full disk does not end
+        /// it. The caller holds <see cref="StoreLock"/>.
+        /// </summary>
+        private void SaveSignIn(string json, FileStream? reserved)
+        {
+            using FileStream? lockFile = TryLockLoginFile();
+            try
+            {
+                WriteStore(json, reserved);
+                _unsavedRenewal = null;
+                _lastSaved = _signIn;
+                return;
+            }
+            catch (Exception ex)
+            {
+                FileLogger.LogExceptionNoStackTrace("The Xbox login could not be saved and stays in memory", ex);
+            }
+
+            (string? held, bool holdsLogin, string? xuid) = _lastRead;
+            bool unchanged = false;
+            try
+            {
+                (string? Held, XboxAccount? Login, string? Content) store = ReadStore();
+                unchanged = store.Held == held;
+                (held, holdsLogin, xuid) = (store.Held, store.Login != null, store.Login?.Xuid);
+            }
+            catch (Exception)
+            {
+                // Not readable now either, so what was read before the sign-in is the best answer.
+            }
+
+            bool sameAccount = xuid != null && xuid == Account.Xuid;
+            string saveFailure = !holdsLogin || sameAccount ? LoginNotSavedCode : EarlierLoginKeptCode;
+            // The login of another account must not come back after a restart.
+            if (unchanged && !sameAccount && xuid != null && Account.Xuid != null)
+            {
+                try
+                {
+                    File.Delete(AppConfig.AccountSettingsStorePath);
+                    (held, holdsLogin, xuid) = (null, false, null);
+                    saveFailure = LoginNotSavedCode;
+                }
+                catch (Exception ex)
+                {
+                    FileLogger.LogExceptionNoStackTrace("The earlier Xbox login could not be deleted", ex);
+                }
+            }
+            _unsavedRenewal = (held, holdsLogin, xuid, Account.RefreshToken, json, _signIn, saveFailure);
+        }
+
+        /// <summary>
+        /// Why the new sign-in of this process is only in memory, or null. Read without <see cref="StoreLock"/>.
+        /// </summary>
+        internal static string? LoginSaveFailure => _unsavedRenewal?.SaveFailure;
+
+        /// <summary>True while a login is only in memory. Read without <see cref="StoreLock"/>.</summary>
+        internal static bool HasUnsavedLogin => _unsavedRenewal != null;
+
+        /// <summary>
+        /// Writes a login whose earlier save failed. Writes only while the store file still holds what it held then, so
+        /// it never recreates a signed-out file or replaces a newer login, and keeps the login in memory when reading or
+        /// writing fails.
+        /// </summary>
+        /// <param name="wait">
+        /// Whether to wait for another container that holds the lock file. Only the last save before the process ends does:
+        /// a try of the timer that waited would hold <see cref="StoreLock"/> against every other save.
+        /// </param>
+        internal static bool SaveUnsavedRenewal(bool wait = false)
         {
             lock (StoreLock)
             {
@@ -956,51 +1229,37 @@ namespace XboxPrefill.Handlers
                     return false;
                 }
 
-                // Never create a file when none exists, because no file means signed out.
-                // Keep the renewal remembered because File.Exists also returns false for an unreadable folder.
-                if (!File.Exists(AppConfig.AccountSettingsStorePath))
-                {
-                    return false;
-                }
-
                 try
                 {
-                    string rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
-                    string json = TokenStorageEncryption.IsEncrypted(rawContent)
-                        ? TokenStorageEncryption.Decrypt(rawContent)
-                        : rawContent;
-                    XboxAccount? stored = JsonSerializer.Deserialize(json, SerializationContext.Default.XboxAccount);
-                    if (stored?.RefreshToken != renewal.FileRefreshToken)
+                    using FileStream lockFile = LockLoginFile(wait);
+                    // Asked before the write too, so a login that may not be saved writes nothing each time.
+                    (string? Held, XboxAccount? Login, string? Content) store = ReadStore();
+                    if (!MayReplace(store, renewal.FileRefreshToken))
                     {
-                        // Another login replaced the file on disk, so this renewal is no longer the current account.
-                        _unsavedRenewal = null;
+                        // Another login replaced the file on disk, so a renewal is no longer the current account.
+                        if (store.Content != null && renewal.SaveFailure == null) { _unsavedRenewal = null; }
                         return false;
                     }
-                }
-                catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
-                {
-                    // A damaged file or replaced key holds no newer login; overwrite it with the renewal below.
+                    if (!WriteStore(renewal.Json, mayReplace: () => MayReplace(ReadStore(), renewal.FileRefreshToken))) { return false; }
                 }
                 catch (Exception)
                 {
-                    // Keep the renewal for the next try; callers run on a timer or at stop and must not throw or repeat log lines.
-                    return false;
-                }
-
-                try
-                {
-                    WriteStore(renewal.Json);
-                }
-                catch (Exception)
-                {
+                    // Keep the login for the next try; callers run on a timer or at stop and must not throw or repeat log lines.
                     return false;
                 }
 
                 _unsavedRenewal = null;
-                _lastSaved = renewal.SignIn;
+                CountAsSaved(renewal.SignIn);
                 return true;
             }
         }
+
+        /// <summary>
+        /// Counts a renewal or a mark that reached the file under the number of its sign-in, 0 when that is not known.
+        /// The first number after the last log out shuts nobody out and makes <see cref="SavedSinceLogOut"/> true.
+        /// </summary>
+        private static void CountAsSaved(long signIn)
+            => _lastSaved = Math.Max(_lastSaved, Math.Max(signIn, _lastLogOut + 1));
 
         /// <summary>
         /// Ends every sign-in that began until now: none of them can save its login any more, and a renewed login whose
@@ -1018,19 +1277,24 @@ namespace XboxPrefill.Handlers
         // 64 KB holds the few-KB encrypted login with room to spare; random bytes cannot be compressed away.
         private const int ReservedBytes = 64 * 1024;
 
-        private FileStream? ReserveStore()
+        /// <param name="required">
+        /// True for a renewal of the login in the file, which is not sent without room for its answer: the file would
+        /// keep a spent login. False for a login that is not in the file, where null means that there is no room.
+        /// </param>
+        private FileStream? ReserveStore(bool required)
         {
             if (_save != null)
             {
                 return null;
             }
 
-            string path = AppConfig.AccountSettingsStorePath + "." + _signIn + ".reserved";
-            FileStream stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+            DeleteLeftReservations();
+            string path = _reservedPrefix + _signIn + ".reserved";
+            FileStream? stream = null;
             try
             {
-                byte[] filler = RandomNumberGenerator.GetBytes(ReservedBytes);
-                stream.Write(filler);
+                stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                stream.Write(RandomNumberGenerator.GetBytes(ReservedBytes));
                 stream.Flush(true);
                 // The key file needs space too, so it is there before the request.
                 lock (StoreLock)
@@ -1042,13 +1306,49 @@ namespace XboxPrefill.Handlers
             }
             catch
             {
-                stream.Dispose();
-                File.Delete(path);
+                stream?.Dispose();
+                DeleteReserved(path);
+                if (!required) { return null; }
                 throw;
             }
         }
 
-        private static void WriteStore(string json, FileStream? reserved = null)
+        // Best effort: a reservation that cannot be deleted must not end the login it was made for, and a later one
+        // deletes it.
+        private static void DeleteReserved(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) { File.Delete(path); }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        // The reserved files of killed processes. No renewal takes an hour, so an older one belongs to nobody.
+        private static void DeleteLeftReservations()
+        {
+            try
+            {
+                string pattern = Path.GetFileName(AppConfig.AccountSettingsStorePath) + ".*.reserved";
+                foreach (string left in Directory.EnumerateFiles(AppConfig.ConfigDir, pattern))
+                {
+                    if (File.GetLastWriteTimeUtc(left) < DateTime.UtcNow.AddHours(-1)) { File.Delete(left); }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The next renewal tries again.
+            }
+        }
+
+        /// <summary>
+        /// Writes a login beside the login file and moves it there. <paramref name="mayReplace"/> is asked right before
+        /// the move, because a write to a slow disk can take longer than another container waits for the lock file.
+        /// </summary>
+        /// <returns>False when <paramref name="mayReplace"/> said no and the login file stayed as it was.</returns>
+        private static bool WriteStore(string json, FileStream? reserved = null, Func<bool>? mayReplace = null)
         {
             string temporary = reserved?.Name ?? AppConfig.AccountSettingsStorePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
@@ -1072,11 +1372,22 @@ namespace XboxPrefill.Handlers
                     stream.Write(bytes);
                     stream.Flush(true);
                 }
+                BeforeReplace?.Invoke();
+                if (mayReplace?.Invoke() == false) { return false; }
                 File.Move(temporary, AppConfig.AccountSettingsStorePath, overwrite: true);
+                return true;
+            }
+            catch (Exception ex) when (reserved != null && ex is IOException or UnauthorizedAccessException)
+            {
+                // Closing writes what the failed write left in the buffer, so it can fail the same way.
+                try { reserved.Dispose(); }
+                catch (IOException) { }
+                // The folder can still have room for a new file, once the reserved one is gone.
+                DeleteReserved(temporary);
+                return WriteStore(json, mayReplace: mayReplace);
             }
             finally
             {
-                reserved?.Dispose();
                 // A failed save leaves no partial copy in the config folder.
                 if (File.Exists(temporary)) { File.Delete(temporary); }
             }

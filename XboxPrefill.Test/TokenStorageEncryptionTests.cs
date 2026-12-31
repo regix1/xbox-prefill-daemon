@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using Spectre.Console;
 using XboxPrefill.Api;
@@ -137,8 +138,74 @@ namespace XboxPrefill.Test
             Assert.Equal("hello-world", TokenStorageEncryption.Decrypt(encrypted));
         }
 
+        // Another container that only reads the broken file refuses the replace for that moment, and writes nothing itself.
+        [Theory]
+        [InlineData(1)]
+        [InlineData(5)]
+        public void Encrypt_BrokenKeyFileRefusedAtFirst_IsReplacedByALaterTry(int refusals)
+        {
+            File.WriteAllText(KeyPath, "broken");
+            Func<string, FileMode, FileStream> open = RefuseReplaces(refusals);
+            string encrypted;
+            try { encrypted = TokenStorageEncryption.Encrypt("hello-world"); }
+            finally { TokenStorageEncryption.OpenKeyFile = open; }
+
+            Assert.Equal("hello-world", TokenStorageEncryption.Decrypt(encrypted));
+            byte[] key = Convert.FromBase64String(File.ReadAllText(KeyPath));
+            Assert.Equal(32, key.Length);
+            // A key of zeros would decrypt its own login too.
+            Assert.Contains(key, part => part != 0);
+        }
+
         [Fact]
-        public void LoadFromFile_KeyFileRotated_ReturnsFreshManagerAndDeletesStaleAccountFile()
+        public async Task Encrypt_TwoSavesRefusedTheBrokenKeyFile_EndWithOneKeyAsync()
+        {
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                File.WriteAllText(KeyPath, "broken");
+                using var start = new Barrier(2);
+                Func<string, FileMode, FileStream> open = RefuseReplaces(2);
+                string[] saved;
+                try
+                {
+                    saved = await Task.WhenAll(Enumerable.Range(0, 2).Select(login => Task.Factory.StartNew(() =>
+                    {
+                        start.SignalAndWait();
+                        return TokenStorageEncryption.Encrypt("login-" + login);
+                    }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
+                }
+                finally { TokenStorageEncryption.OpenKeyFile = open; }
+
+                Assert.Equal(["login-0", "login-1"], saved.Select(TokenStorageEncryption.Decrypt));
+            }
+        }
+
+        [Fact]
+        public void Encrypt_BrokenKeyFileThatIsNeverWritable_FailsWithinASecondAndKeepsTheFile()
+        {
+            File.WriteAllText(KeyPath, "broken");
+            Func<string, FileMode, FileStream> open = RefuseReplaces(int.MaxValue);
+            Stopwatch tried = Stopwatch.StartNew();
+            try { Assert.Throws<InvalidOperationException>(() => TokenStorageEncryption.Encrypt("hello-world")); }
+            finally { TokenStorageEncryption.OpenKeyFile = open; }
+
+            Assert.True(tried.ElapsedMilliseconds < 1000, $"the save gave up after {tried.ElapsedMilliseconds} ms");
+            Assert.Equal("broken", File.ReadAllText(KeyPath));
+        }
+
+        // Refuses the first opens of a key file that exists. Returns the open a test has to put back.
+        private static Func<string, FileMode, FileStream> RefuseReplaces(int count)
+        {
+            Func<string, FileMode, FileStream> open = TokenStorageEncryption.OpenKeyFile;
+            int asked = 0;
+            TokenStorageEncryption.OpenKeyFile = (path, mode) => mode == FileMode.Open && Interlocked.Increment(ref asked) <= count
+                ? throw new IOException("The key file is in use.")
+                : open(path, mode);
+            return open;
+        }
+
+        [Fact]
+        public void LoadFromFile_KeyFileRotated_ReturnsFreshManagerAndKeepsTheAccountFile()
         {
             var encrypted = TokenStorageEncryption.Encrypt("{\"refreshToken\":\"abc123\"}");
             File.WriteAllText(AccountPath, encrypted);
@@ -152,11 +219,12 @@ namespace XboxPrefill.Test
             var manager = XboxAccountManager.LoadFromFile(AnsiConsole.Console, new NullXboxAuthProvider());
 
             Assert.Null(manager.Account);
-            Assert.False(File.Exists(AccountPath), "The undecryptable account file should have been deleted.");
+            // Without its file the login would count as signed out in every other container.
+            Assert.Equal(encrypted, File.ReadAllText(AccountPath));
         }
 
         [Fact]
-        public void LoadFromFile_LegacyPoisonedBlob_ReturnsFreshManagerAndDeletesStaleAccountFile()
+        public void LoadFromFile_LegacyPoisonedBlob_ReturnsFreshManagerAndKeepsTheAccountFile()
         {
             // An "ENC:"-prefixed blob that no key derived by this process can decrypt (random ciphertext/tag).
             // Against the pre-fix code (unguarded TokenStorageEncryption.Decrypt in LoadFromFile) this throws
@@ -169,7 +237,7 @@ namespace XboxPrefill.Test
             var manager = XboxAccountManager.LoadFromFile(AnsiConsole.Console, new NullXboxAuthProvider());
 
             Assert.Null(manager.Account);
-            Assert.False(File.Exists(AccountPath), "The undecryptable account file should have been deleted.");
+            Assert.Equal("ENC:" + Convert.ToBase64String(garbage), File.ReadAllText(AccountPath));
         }
 
         private sealed class NullXboxAuthProvider : IXboxAuthProvider

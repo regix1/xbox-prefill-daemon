@@ -129,7 +129,7 @@ public sealed class RejectedTokensLoginTests : IDisposable
             SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
             try
             {
-                failure = Record.Exception(session.ExpireTokens);
+                failure = Record.Exception(() => { session.ExpireTokens(); });
             }
             finally
             {

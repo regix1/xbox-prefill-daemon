@@ -35,6 +35,11 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
 
     public void Dispose()
     {
+        // A login that is only in memory would sign the next test in.
+        lock (XboxAccountManager.StoreLock)
+        {
+            XboxAccountManager.ForgetSignIns();
+        }
         Directory.Delete(Folder, recursive: true);
         Directory.Move(OriginalFolder, Folder);
     }
@@ -95,7 +100,7 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
 
         SaveLogin();
         string refusal = "";
-        JsonElement ending = await SignInFailureAsync(command, () =>
+        JsonElement ending = await SignInEndingAsync(command, null, () =>
         {
             (onlyTheKey ? (Action)RefuseKey : RefuseFolder)();
             refusal = Record.Exception(() => File.ReadAllText(onlyTheKey ? KeyPath : AccountPath))!.Message;
@@ -108,11 +113,12 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         Assert.Equal(SavedRefreshToken, Load().Account?.RefreshToken);
     }
 
-    // A plain store is read without the key, and its first save needs the key.
+    // A plain store is read without the key, and its first save needs the key. A login handed over stays in memory then,
+    // and the message says that the file still holds the earlier one, whose account it does not name.
     [Theory]
     [InlineData("login")]
     [InlineData("provide-auto-login")]
-    public async Task ASaveThatFailsAtASignInNamesNoReasonAsync(string command)
+    public async Task ASaveThatFailsAtASignInStillSignsInAsync(string command)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -122,21 +128,19 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         SaveLogin();
         File.WriteAllText(AccountPath, JsonSerializer.Serialize(Load().Account, SerializationContext.Default.XboxAccount));
 
-        JsonElement ending = await SignInFailureAsync(command, RefuseKey, OpenKey);
+        // The saved login is still good, so a log in sends nothing.
+        using AccountRefreshTests.LoginHandler? microsoft = command == "login" ? null : new AccountRefreshTests.LoginHandler();
+        JsonElement ending = await SignInEndingAsync(command, microsoft, RefuseKey, OpenKey);
 
-        if (command == "login")
-        {
-            Assert.Equal("logged-in", ending.GetProperty("state").GetString());
-            Assert.False(ending.TryGetProperty("errorCode", out _), ending.GetRawText());
-            return;
-        }
-
-        Assert.Equal("login-failed", ending.GetProperty("errorCode").GetString());
-        Assert.False(ending.TryGetProperty("reasonCode", out _), ending.GetRawText());
+        Assert.Equal("logged-in", ending.GetProperty("state").GetString());
+        Assert.False(ending.TryGetProperty("errorCode", out _), ending.GetRawText());
+        Assert.Equal(command == "login" ? null : "earlier-login-kept",
+            ending.TryGetProperty("reasonCode", out JsonElement reason) ? reason.GetString() : null);
     }
 
-    // Signs in as a connected client while a path is refused, and returns the pushed state that says it failed.
-    private static async Task<JsonElement> SignInFailureAsync(string command, Action refuse, Action open)
+    // Signs in as a connected client while a path is refused, and returns the pushed state that ends it. Microsoft is
+    // null for a sign-in that ends before it asks.
+    private static async Task<JsonElement> SignInEndingAsync(string command, AccountRefreshTests.LoginHandler? microsoft, Action refuse, Action open)
     {
         string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
         Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
@@ -154,10 +158,19 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
             refuse();
             try
             {
-                CommandResponse started = await commands.HandleCommandAsync(
-                    command == "login" ? new CommandRequest { Id = "sign-in", Type = command } : DaemonCommandTests.EncryptedAutoLogin(),
-                    CancellationToken.None);
-                Assert.True(started.Success, started.Error);
+                CommandRequest request = command == "login"
+                    ? new CommandRequest { Id = "sign-in", Type = command }
+                    : DaemonCommandTests.EncryptedAutoLogin();
+                if (microsoft is null)
+                {
+                    CommandResponse started = await commands.HandleCommandAsync(request, CancellationToken.None);
+                    Assert.True(started.Success, started.Error);
+                }
+                else
+                {
+                    microsoft.Release.TrySetResult();
+                    _ = await LateLoginSaveTests.StartRenewalAsync(commands, request, microsoft);
+                }
                 while (true)
                 {
                     using JsonDocument frame = await CacheStatusTests.ReadFrameAsync(client.GetStream()).WaitAsync(TimeSpan.FromSeconds(10));

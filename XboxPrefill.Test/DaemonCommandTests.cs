@@ -222,7 +222,7 @@ public sealed class DaemonCommandTests
     [Fact]
     public async Task ClearCacheDuringAPrefillAnswersPrefillActive()
     {
-        await using var commands = await StartBlockingRunAsync();
+        await using SocketCommandInterface commands = await StartBlockingRunAsync(token => Task.Delay(Timeout.Infinite, token));
 
         var response = await commands.HandleCommandAsync(
             new CommandRequest { Id = "clear", Type = "clear-cache" },
@@ -257,33 +257,33 @@ public sealed class DaemonCommandTests
         }
     }
 
-    // A sign-out while runs drain leaves the daemon signed out with a run still going.
-    [Fact]
-    public async Task LoginWhileRunsDrainAnswersPrefillActive()
+    // A sign-out while runs drain leaves the daemon signed out with a run still going. The sign-in waits for that run, so
+    // this one is canceled before the run ends and asks Microsoft for nothing.
+    [Theory]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task ASignInWhileRunsDrainIsAcceptedAsync(string command)
     {
-        await using var commands = await StartBlockingRunAsync();
-        typeof(SocketCommandInterface).GetField("_isLoggedIn", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(commands, false);
+        var runEnd = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using SocketCommandInterface commands = await StartBlockingRunAsync(_ => runEnd.Task);
+        SelectedAppsEstimateTests.SetField(commands, "_isLoggedIn", false);
+        try
+        {
+            CommandResponse started = await commands.HandleCommandAsync(
+                command == "login" ? new CommandRequest { Id = "login", Type = command } : EncryptedAutoLogin(),
+                CancellationToken.None);
 
-        var response = await commands.HandleCommandAsync(
-            new CommandRequest { Id = "login", Type = "login" },
-            CancellationToken.None);
-
-        Assert.False(response.Success);
-        Assert.Equal("prefill-active", response.ErrorCode);
-    }
-
-    [Fact]
-    public async Task AutoLoginWhileRunsDrainAnswersPrefillActive()
-    {
-        await using var commands = await StartBlockingRunAsync();
-        typeof(SocketCommandInterface).GetField("_isLoggedIn", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(commands, false);
-
-        var response = await commands.HandleCommandAsync(EncryptedAutoLogin(), CancellationToken.None);
-
-        Assert.False(response.Success);
-        Assert.Equal("prefill-active", response.ErrorCode);
+            Assert.True(started.Success, started.Error);
+            CommandResponse status = await commands.HandleCommandAsync(new CommandRequest { Id = "status", Type = "status" }, CancellationToken.None);
+            Assert.True(Assert.IsType<StatusData>(status.Data).IsLoggingIn, "the accepted sign-in is not in the status");
+            CommandResponse canceled = await commands.HandleCommandAsync(new CommandRequest { Id = "cancel", Type = "cancel-login" }, CancellationToken.None);
+            Assert.Equal("Login canceled", canceled.Message);
+            await ((Task)SavedLoginOutlivesRefusedReadsTests.PrivateField(commands, "_loginTask")).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            runEnd.TrySetResult();
+        }
     }
 
     [Fact]
@@ -301,14 +301,14 @@ public sealed class DaemonCommandTests
         Assert.Equal("login-in-progress", response.ErrorCode);
     }
 
-    private static async Task<SocketCommandInterface> StartBlockingRunAsync()
+    private static async Task<SocketCommandInterface> StartBlockingRunAsync(Func<CancellationToken, Task> runAsync)
     {
         var protocol = new PrefillProtocol(3, "3");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var commands = new SocketCommandInterface(0, protocol, async (_, token) =>
         {
             entered.TrySetResult();
-            await Task.Delay(Timeout.Infinite, token);
+            await runAsync(token);
         });
         Assert.True((await commands.HandleCommandAsync(ConcurrentPrefillTests.Start("A", protocol), CancellationToken.None)).Success);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -317,7 +317,7 @@ public sealed class DaemonCommandTests
 
     // The client side of the daemon's credential exchange: P-256 ECDH, HKDF-SHA256 salted with the challenge id,
     // then AES-GCM over the auto-login JSON.
-    internal static CommandRequest EncryptedAutoLogin()
+    internal static CommandRequest EncryptedAutoLogin(string refreshToken = "token")
     {
         var challenge = SecureCredentialExchange.CreateChallenge("auto-login");
         var serverPublicKey = Convert.FromBase64String(challenge.ServerPublicKey);
@@ -339,7 +339,7 @@ public sealed class DaemonCommandTests
 
         var aesKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, client.DeriveKeyMaterial(server.PublicKey), 32,
             Encoding.UTF8.GetBytes(challenge.ChallengeId), Encoding.UTF8.GetBytes("XboxPrefill-Credential-Encryption"));
-        var plaintext = Encoding.UTF8.GetBytes("{\"refreshToken\":\"token\"}");
+        byte[] plaintext = Encoding.UTF8.GetBytes($"{{\"refreshToken\":\"{refreshToken}\"}}");
         var nonce = RandomNumberGenerator.GetBytes(12);
         var ciphertext = new byte[plaintext.Length];
         var tag = new byte[16];

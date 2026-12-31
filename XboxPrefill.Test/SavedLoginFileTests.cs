@@ -220,7 +220,8 @@ public sealed class SavedLoginFileTests : IDisposable
 
         using var xbox = new RenewingXbox("twice-renewed", "twice-renewed-again");
         await FailToSaveTheRenewalAsync(LoadRunOut("twice-saved"), xbox);
-        await FailToSaveTheRenewalAsync(SavedLoginOutlivesRefusedReadsTests.Load(), xbox);
+        // The login was only in memory before, so nothing is lost and the log in goes on.
+        Assert.Null(await RenewWithARefusedFolderAsync(SavedLoginOutlivesRefusedReadsTests.Load(), xbox));
 
         Assert.Equal("twice-renewed-again", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
         Assert.Equal(["twice-saved", "twice-renewed"], xbox.SentTokens);
@@ -232,10 +233,11 @@ public sealed class SavedLoginFileTests : IDisposable
     {
         if (OperatingSystem.IsWindows()) { return; }
 
-        using var xbox = new RenewingXbox("banned-renewed", "banned-renewed-again");
+        using var xbox = new RenewingXbox("banned-renewed", "banned-renewed-again", "unused");
         await FailToSaveTheRenewalAsync(LoadRunOut("banned-saved"), xbox);
         xbox.RefusesTheAccount = true;
-        await FailToSaveTheRenewalAsync(SavedLoginOutlivesRefusedReadsTests.Load(), xbox);
+        // The log in goes on to the question for a code, which this Microsoft does not have.
+        Assert.IsType<XboxLoginException>(await RenewWithARefusedFolderAsync(SavedLoginOutlivesRefusedReadsTests.Load(), xbox));
 
         Assert.Equal("banned-renewed-again", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
     }
@@ -254,7 +256,7 @@ public sealed class SavedLoginFileTests : IDisposable
         SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
         try
         {
-            failure = Record.Exception(session.ExpireTokens);
+            failure = Record.Exception(() => { session.ExpireTokens(); });
         }
         finally
         {
@@ -541,23 +543,18 @@ public sealed class SavedLoginFileTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AnImportedLoginIsNotSentWhenSpaceCannotBeReservedAsync(bool fullDisk)
+    public async Task AnImportedLoginIsSentWhenSpaceCannotBeReservedAsync(bool fullDisk)
     {
         if (OperatingSystem.IsWindows()) { return; }
 
         using var xbox = new RenewingXbox("imported-renewed");
         XboxAccountManager account = LoadRunOut("import-saved");
         byte[] originalBytes = File.ReadAllBytes(AccountPath);
-        string? originalRefresh = account.Account?.RefreshToken;
-        DateTime? originalIssued = account.Account?.RefreshTokenIssuedUtc;
-        string? originalDeviceKey = account.Account?.DeviceKeyPkcs8;
-        XblRequestSigner? originalSigner = account.Signer;
         using XblRequestSigner replacementSigner = XblRequestSigner.CreateNew();
         string replacementKey = replacementSigner.ExportPkcs8Base64();
         SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox));
         string reservedPath = ReservedPathOf(account);
 
-        Exception? failure;
         bool linkGone = true;
         if (fullDisk)
         {
@@ -569,7 +566,7 @@ public sealed class SavedLoginFileTests : IDisposable
         }
         try
         {
-            failure = await Record.ExceptionAsync(() => account.ImportAndLoginAsync("imported-token", replacementKey).WaitAsync(TimeSpan.FromSeconds(10)));
+            await account.ImportAndLoginAsync("imported-token", replacementKey).WaitAsync(TimeSpan.FromSeconds(10));
         }
         finally
         {
@@ -580,37 +577,32 @@ public sealed class SavedLoginFileTests : IDisposable
             }
             else
             {
-                lock (XboxAccountManager.StoreLock)
-                {
-                    XboxAccountManager.ForgetSignIns();
-                }
                 SavedLoginOutlivesRefusedReadsTests.OpenFolder();
             }
         }
 
-        IOException ioError = Assert.IsAssignableFrom<IOException>(failure);
+        Assert.True(linkGone, "the symbolic link to /dev/full was left behind");
+        Assert.False(File.Exists(reservedPath));
+        Assert.Equal(["imported-token"], xbox.SentTokens);
+        Assert.Equal("imported-renewed", account.Account?.RefreshToken);
+        Assert.Equal(replacementKey, account.Account?.DeviceKeyPkcs8);
         if (fullDisk)
         {
-            Assert.Contains("no space left on device", ioError.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.True(linkGone, "the symbolic link to /dev/full was left behind");
-            Assert.False(File.Exists(reservedPath));
+            // Only the reservation had no room, so the login was saved at once.
+            Assert.Null(XboxAccountManager.LoginSaveFailure);
         }
         else
         {
-            Assert.Contains(AppConfig.ConfigDir, ioError.Message, StringComparison.Ordinal);
+            Assert.NotNull(XboxAccountManager.LoginSaveFailure);
+            Assert.Equal(originalBytes, File.ReadAllBytes(AccountPath));
+            Assert.True(XboxAccountManager.SaveUnsavedRenewal(), "the login in memory was not saved once the folder was open");
         }
-        Assert.Empty(xbox.SentTokens);
-        Assert.Equal(originalRefresh, account.Account?.RefreshToken);
-        Assert.Equal(originalIssued, account.Account?.RefreshTokenIssuedUtc);
-        Assert.Equal(originalDeviceKey, account.Account?.DeviceKeyPkcs8);
-        Assert.Same(originalSigner, account.Signer);
-        Assert.Equal(originalBytes, File.ReadAllBytes(AccountPath));
 
-        XboxAccountManager restarted = SavedLoginOutlivesRefusedReadsTests.Load();
-        Assert.Equal("import-saved", restarted.Account?.RefreshToken);
-        SelectedAppsEstimateTests.SetField(restarted, "_client", new HttpClient(xbox));
-        await restarted.ImportAndLoginAsync("imported-token", replacementKey).WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(["imported-token"], xbox.SentTokens);
+        // Only what is in the file survives a restart.
+        lock (XboxAccountManager.StoreLock)
+        {
+            XboxAccountManager.ForgetSignIns();
+        }
         Assert.Equal("imported-renewed", SavedLoginOutlivesRefusedReadsTests.Load().Account?.RefreshToken);
     }
 
@@ -737,7 +729,7 @@ public sealed class SavedLoginFileTests : IDisposable
         long lastSignIn = (long)typeof(XboxAccountManager)
             .GetField("_lastSignIn", BindingFlags.Static | BindingFlags.NonPublic)!
             .GetValue(null)!;
-        string reservedPath = $"{AccountPath}.{lastSignIn + 1}.reserved";
+        string reservedPath = ReservedPathOf(lastSignIn + 1);
         File.CreateSymbolicLink(reservedPath, "/dev/full");
         int port = CacheStatusTests.GetUnusedTcpPort();
         await using var commands = new SocketCommandInterface(port);
@@ -889,9 +881,13 @@ public sealed class SavedLoginFileTests : IDisposable
     }
 
     private static string ReservedPathOf(XboxAccountManager account)
+        => ReservedPathOf((long)SavedLoginOutlivesRefusedReadsTests.PrivateField(account, "_signIn"));
+
+    private static string ReservedPathOf(long signIn)
     {
-        long signIn = (long)SavedLoginOutlivesRefusedReadsTests.PrivateField(account, "_signIn");
-        return $"{AccountPath}.{signIn}.reserved";
+        string prefix = (string)typeof(XboxAccountManager)
+            .GetField("_reservedPrefix", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        return $"{prefix}{signIn}.reserved";
     }
 
     private static string ReadInode(string path)
@@ -929,6 +925,9 @@ public sealed class SavedLoginFileTests : IDisposable
 
     // One log in whose answer cannot be saved. Its session then ends as Shutdown ends it.
     internal static async Task FailToSaveTheRenewalAsync(XboxAccountManager account, RenewingXbox xbox)
+        => Assert.IsAssignableFrom<IOException>(await RenewWithARefusedFolderAsync(account, xbox));
+
+    private static async Task<Exception?> RenewWithARefusedFolderAsync(XboxAccountManager account, RenewingXbox xbox)
     {
         bool refused = false;
         using var duringAnswer = new ApiAuthAndTimeoutTests.CatalogOverrideHandler(xbox, request =>
@@ -956,8 +955,8 @@ public sealed class SavedLoginFileTests : IDisposable
             }
         }
 
-        Assert.IsAssignableFrom<IOException>(failure);
         account.ClearAccount();
+        return failure;
     }
 
     /// <summary>

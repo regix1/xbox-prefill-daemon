@@ -115,7 +115,7 @@ namespace XboxPrefill.Handlers
         /// Creation is exclusive (FileMode.CreateNew), and broken content is replaced through a handle no
         /// other process shares, so two containers racing on the same shared volume can never both "win"
         /// and last-writer-wins each other's key - the loser instead reads back whatever the winner
-        /// wrote. A corrupt (non-Base64), wrong-length, or missing key file is
+        /// wrote, and replaces the file itself when it is still broken. A corrupt (non-Base64), wrong-length, or missing key file is
         /// regenerated rather than thrown on; any account file it previously protected becomes
         /// undecryptable, which the guarded Decrypt call sites discard. A key file that exists but cannot
         /// be read is left alone, and the read error is thrown.
@@ -152,24 +152,40 @@ namespace XboxPrefill.Handlers
 
             // Lost the race to another process/container sharing this volume: it holds the broken file, or its
             // file appeared between our initial read attempt and here. Defer to whatever the winner
-            // wrote so every writer converges on ONE key instead of last-writer-wins; a brief
-            // write-in-progress window is covered by a few short retries before giving up.
-            CryptographicOperations.ZeroMemory(key);
-            for (var attempt = 0; attempt < 5; attempt++)
+            // wrote so every writer converges on ONE key instead of last-writer-wins. The other one may only
+            // have read the broken file and written nothing, so each of a few short tries replaces a file that
+            // is still broken. The wait is random, or two processes in step would refuse each other every time.
+            byte[]? winner = null;
+            try
             {
-                try
+                for (var attempt = 0; attempt < 5; attempt++)
                 {
-                    byte[]? winner = TryReadValidKeyFile(keyPath, out _);
-                    if (winner != null)
+                    try
                     {
-                        return winner;
+                        winner = TryReadValidKeyFile(keyPath, out broken);
+                        if (winner == null && broken)
+                        {
+                            winner = TryReplaceBrokenKeyFile(keyPath, key);
+                        }
+                        if (winner != null)
+                        {
+                            return winner;
+                        }
                     }
+                    catch (Exception ex) when (attempt < 4 && ex is (IOException or UnauthorizedAccessException))
+                    {
+                        // The winner may still be writing.
+                    }
+                    Thread.Sleep(RandomNumberGenerator.GetInt32(10, 30));
                 }
-                catch (Exception ex) when (attempt < 4 && ex is (IOException or UnauthorizedAccessException))
+            }
+            finally
+            {
+                // Only here, because a cleared key written to the file would pass for a good one.
+                if (winner != key)
                 {
-                    // The winner may still be writing.
+                    CryptographicOperations.ZeroMemory(key);
                 }
-                Thread.Sleep(20);
             }
 
             throw new InvalidOperationException($"Unable to read or create the token storage key file at '{keyPath}'.");
@@ -303,11 +319,15 @@ namespace XboxPrefill.Handlers
             return true;
         }
 
+        // A test replaces the open to refuse it for a moment, as another container that reads the file does.
+        internal static Func<string, FileMode, FileStream> OpenKeyFile { get; set; } =
+            (path, mode) => new FileStream(path, mode, FileAccess.ReadWrite, FileShare.None);
+
         private static FileStream? TryOpenKeyFileExclusive(string keyPath, FileMode mode)
         {
             try
             {
-                return new FileStream(keyPath, mode, FileAccess.ReadWrite, FileShare.None);
+                return OpenKeyFile(keyPath, mode);
             }
             catch (IOException)
             {

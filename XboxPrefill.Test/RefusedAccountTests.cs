@@ -6,6 +6,7 @@ using Spectre.Console;
 using XboxPrefill.Api;
 using XboxPrefill.Handlers;
 using XboxPrefill.Models.ApiResponses;
+using XboxPrefill.Models.Exceptions;
 using XboxPrefill.Settings;
 
 namespace XboxPrefill.Test;
@@ -98,6 +99,72 @@ public sealed class RefusedAccountTests
             await commands.StopAsync();
             Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
         }
+    }
+
+    // The answer says nothing about the account, and the refresh token sent before it is spent.
+    [Theory]
+    [InlineData("user.auth.xboxlive.com", false)]
+    [InlineData("device.auth.xboxlive.com", false)]
+    [InlineData("xsts.auth.xboxlive.com", false)]
+    [InlineData("user.auth.xboxlive.com", true)]
+    [InlineData("device.auth.xboxlive.com", true)]
+    [InlineData("xsts.auth.xboxlive.com", true)]
+    public async Task AnAnswerWithoutATokenIsAFailedRequestAndTheRenewedLoginIsSavedAsync(string host, bool handedOver)
+    {
+        using var folder = new SavedLoginOutlivesRefusedReadsTests();
+        using var accounts = new SharedLoginFolderTests.XboxAccounts();
+        accounts.SaveLogin("o", TimeSpan.FromHours(-1));
+        XboxAccountManager account = SharedLoginFolderTests.LoadWith(accounts);
+        using var xbox = new ApiAuthAndTimeoutTests.CatalogOverrideHandler(accounts, request => request.RequestUri!.Host == host
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") }
+            : null);
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox, disposeHandler: false));
+        Task codeAsked = ((LoginCancelTests.PresentRecorder)SavedLoginOutlivesRefusedReadsTests.PrivateField(account, "_authProvider")).Presented.Task;
+        using var testEnd = new CancellationTokenSource();
+
+        Task signIn = handedOver
+            ? account.ImportAndLoginAsync(accounts.Handover("n"), "", testEnd.Token)
+            : account.LoginAsync(interactive: true, testEnd.Token);
+        await Task.WhenAny(signIn, codeAsked).WaitAsync(TimeSpan.FromSeconds(10));
+        // A sign-in that asked for a code would wait 15 minutes for it.
+        await testEnd.CancelAsync();
+        Exception? failure = await Record.ExceptionAsync(() => signIn.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.False(codeAsked.IsCompleted, "The sign-in asked for another account.");
+        Assert.IsType<HttpRequestException>(failure);
+        Assert.Equal(handedOver ? "n.2.2" : "o.1.2", SharedLoginFolderTests.SavedRefreshToken());
+    }
+
+    [Fact]
+    public async Task ARequestThatRunsOutOfTimeKeepsTheRenewedLoginOfAnImportAsync()
+    {
+        using var folder = new SavedLoginOutlivesRefusedReadsTests();
+        using var accounts = new SharedLoginFolderTests.XboxAccounts();
+        accounts.SaveLogin("o", TimeSpan.FromHours(8));
+        XboxAccountManager account = SharedLoginFolderTests.LoadWith(accounts);
+        // An HttpClient reports its own time limit as a canceled task.
+        using var xbox = new ApiAuthAndTimeoutTests.CatalogOverrideHandler(accounts, request =>
+            request.RequestUri!.Host == "user.auth.xboxlive.com" ? throw new TaskCanceledException() : null);
+        SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox, disposeHandler: false));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => account.ImportAndLoginAsync(accounts.Handover("n"), "").WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal("n.2.2", SharedLoginFolderTests.SavedRefreshToken());
+    }
+
+    [Fact]
+    public async Task AnImportOfARefusedAccountLeavesTheEarlierLoginInTheFileAsync()
+    {
+        using var folder = new SavedLoginOutlivesRefusedReadsTests();
+        using var accounts = new SharedLoginFolderTests.XboxAccounts { RefusedAccount = "n" };
+        accounts.SaveLogin("o", TimeSpan.FromHours(8));
+        XboxAccountManager account = SharedLoginFolderTests.LoadWith(accounts);
+
+        await Assert.ThrowsAsync<XboxLoginException>(
+            () => account.ImportAndLoginAsync(accounts.Handover("n"), "").WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal("o.1.1", SharedLoginFolderTests.SavedRefreshToken());
     }
 
     // A client takes a message about the refused account that follows the new sign-in's first message as the end of

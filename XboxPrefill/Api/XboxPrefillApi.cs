@@ -55,8 +55,11 @@ public sealed class XboxPrefillApi : IDisposable
     /// <summary>Expiry (UTC) of the MSA refresh token (issued + ~90d); the real ~90d re-login bound. Null when none stamped / not logged in.</summary>
     public DateTime? AuthExpiryUtc => _xboxManager?.AuthExpiryUtc;
 
-    /// <summary>Drops the XSTS tokens Xbox Live rejected, so the next login mints new ones instead of reusing them.</summary>
-    public void ExpireTokens() => _xboxManager?.ExpireTokens();
+    /// <summary>
+    /// Drops the XSTS tokens Xbox Live rejected, so the next login mints new ones instead of reusing them. False when
+    /// the sign-in is not lost, because a newer login took the place of the refused one.
+    /// </summary>
+    public bool ExpireTokens(string? refusedAccessToken) => _xboxManager?.ExpireTokens(refusedAccessToken) ?? true;
 
     /// <summary>
     /// Initializes the API and logs into Xbox.

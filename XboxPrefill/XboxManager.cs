@@ -80,7 +80,7 @@ namespace XboxPrefill
         public void ClearAccount() => _accountManager.ClearAccount();
 
         /// <summary>Drops the XSTS tokens Xbox Live rejected. See <see cref="XboxAccountManager.ExpireTokens"/>.</summary>
-        public void ExpireTokens() => _accountManager.ExpireTokens();
+        public bool ExpireTokens(string? refusedAccessToken) => _accountManager.ExpireTokens(refusedAccessToken);
 
         public async Task InitializeAsync(CancellationToken cancellationToken)
         {
