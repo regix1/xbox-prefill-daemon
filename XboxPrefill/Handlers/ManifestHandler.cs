@@ -1,5 +1,7 @@
 #nullable enable annotations
 
+using XboxPrefill.Extensions;
+
 namespace XboxPrefill.Handlers
 {
     /// <summary>
@@ -43,6 +45,7 @@ namespace XboxPrefill.Handlers
 
             var manifest = new PackageManifest();
             var queue = new List<QueuedRequest>();
+            var packageVersions = new List<(string Id, string Version)>();
             int fileCount = 0;
             bool emptyPackage = false;
 
@@ -63,9 +66,10 @@ namespace XboxPrefill.Handlers
 
                 emptyPackage |= package.PackageFiles.Count == 0;
 
-                if (string.IsNullOrEmpty(manifest.Version) && !string.IsNullOrEmpty(package.Version))
+                if (!string.IsNullOrEmpty(package.Version))
                 {
                     manifest.Version = package.Version;
+                    packageVersions.Add((contentId, package.Version));
                 }
 
                 foreach (var file in package.PackageFiles)
@@ -122,6 +126,15 @@ namespace XboxPrefill.Handlers
                     throw new InvalidDataException($"Xbox sent a package of product {app.AppId} ({app.Title}) without any file to download.");
                 }
                 throw new ManifestException($"Package for product {app.AppId} ({app.Title}) contained no downloadable files.");
+            }
+
+            // Microsoft updates each package on its own, but LANCache Manager stores one revision of at most 512 characters
+            // for a game. So packages with different versions share a hash, which changes with every one of them.
+            if (packageVersions.Select(package => package.Version).Distinct(StringComparer.Ordinal).Count() > 1)
+            {
+                IEnumerable<string> lines = packageVersions.OrderBy(package => package.Id, StringComparer.Ordinal)
+                    .Select(package => $"{package.Id}={package.Version}");
+                manifest.Version = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', lines))).ToHexString();
             }
 
             // Collect the stable per-file path fragments (path only, query string stripped) for the

@@ -5,6 +5,7 @@ using System.Text.Json;
 using LancachePrefill.Common.SelectAppsTui;
 using Spectre.Console;
 using XboxPrefill.Api;
+using XboxPrefill.Handlers;
 using XboxPrefill.Models.ApiResponses;
 using XboxPrefill.Settings;
 
@@ -160,6 +161,30 @@ public sealed class SelectedAppsFileTests
                 await File.WriteAllTextAsync(path, previous);
             }
         }
+    }
+
+    // A folder in the file's place refuses the save. The size estimate counts the newest choice all the same.
+    [Fact]
+    public async Task FailedSave_TheEstimateFollowsTheNewChoiceAsync()
+    {
+        using var emptyConfig = new SavedLoginOutlivesRefusedReadsTests();
+        Directory.CreateDirectory(AppConfig.UserSelectedAppsPath);
+        using var clients = new HttpClientFactory(AnsiConsole.Console, SelectedAppsEstimateTests.CreateAccountManager(),
+            new CatalogHandler(["OWNED"], 1024), new CatalogHandler(["OWNED"], 1024));
+        using XboxPrefillApi api = ApiAuthAndTimeoutTests.CreateApi(clients, ["chosen-before"]);
+        var log = new SelectedAppsEstimateTests.WarningLog();
+        SelectedAppsEstimateTests.SetField(api, "_progress", log);
+
+        Assert.Null(Record.Exception(() => api.SetSelectedApps(["OWNED"])));
+        SelectedAppsStatus one = await api.GetSelectedAppsStatusAsync([]);
+        Assert.Null(Record.Exception(() => api.SetSelectedApps([])));
+        SelectedAppsStatus none = await api.GetSelectedAppsStatusAsync([]);
+
+        Assert.Equal("OWNED", Assert.Single(one.Apps).AppId);
+        Assert.Equal(1024, one.TotalDownloadSize);
+        Assert.Empty(none.Apps);
+        Assert.Equal(2, log.Warnings.Count);
+        Assert.All(log.Warnings, line => Assert.StartsWith("Failed to save the selected apps", line, StringComparison.Ordinal));
     }
 
     // Saving and reading the selection use only the console and the fixed file path.

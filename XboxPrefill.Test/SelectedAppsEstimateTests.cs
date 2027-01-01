@@ -1,3 +1,4 @@
+using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using LancachePrefill.Common;
@@ -129,6 +130,55 @@ public sealed class SelectedAppsEstimateTests : IDisposable
 
         Assert.Equal(["size-failed", "size-failed"], fromTheContainer.Apps.Select(app => app.UnavailableReasonCode));
         Assert.Contains(path, Assert.Single(log.Warnings), StringComparison.Ordinal);
+    }
+
+    // OWNED has two packages, and Microsoft updates only the second one.
+    [Fact]
+    public async Task AnUpdateOfALaterPackageCountsInTheEstimateAndTheCacheCheck()
+    {
+        const long SecondPackageSize = 1024;
+        string secondVersion = "revision-2";
+        using HttpClientFactory clients = CreateClients(request =>
+        {
+            Uri uri = request.RequestUri!;
+            string? json = null;
+            if (uri.Query.Contains("bigIds=OWNED", StringComparison.Ordinal))
+            {
+                json = """{"Products":[{"ProductId":"OWNED","DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"ContentId":"content-OWNED"},{"ContentId":"content-second"}]}}}]}]}""";
+            }
+            else if (uri.AbsolutePath.EndsWith("/content-second", StringComparison.Ordinal))
+            {
+                json = $$"""{"PackageFound":true,"Version":"{{secondVersion}}","PackageFiles":[{"FileName":"file.bin","FileSize":{{SecondPackageSize}},"RelativeUrl":"/files/second","CdnRootPaths":["https://assets1.xboxlive.com"]}]}""";
+            }
+            return json == null ? null : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+        });
+        var records = new AppInfoHandler(
+            Path.Combine(_directory.FullName, "success.json"),
+            (source, target) => File.Move(source, target, true));
+        XboxPrefillApi api = CreateApi(clients, records);
+        var packages = new ManifestHandler(AnsiConsole.Console, new XboxApi(AnsiConsole.Console, clients));
+        string revision = (await packages.ResolvePackageAsync(
+            new AppInfo { AppId = "OWNED", Title = "OWNED" }, new PackageRequestCount(), null, CancellationToken.None)).Version;
+        records.MarkDownloadAsSuccessful(new AppInfo { AppId = "OWNED", BuildVersion = revision });
+        List<CachedAppInput> stored = [new CachedAppInput { AppId = "OWNED", Revision = revision }];
+
+        Assert.Equal("up to date: True, True, True", await ReadAsync());
+
+        secondVersion = "revision-3";
+
+        Assert.Equal("up to date: False, False, False", await ReadAsync());
+        SelectedAppsStatus updated = await api.GetSelectedAppsStatusAsync(stored);
+        Assert.Equal(PackageSize + SecondPackageSize, Assert.Single(updated.Apps, app => app.AppId == "OWNED").DownloadSize);
+
+        // The estimate with the manager's list, the estimate with the container's own, and the cache check.
+        async Task<string> ReadAsync()
+        {
+            SelectedAppsStatus fromTheManager = await api.GetSelectedAppsStatusAsync(stored);
+            SelectedAppsStatus fromTheContainer = await api.GetSelectedAppsStatusAsync(null);
+            CacheStatusResult check = await api.CheckCacheStatusAsync(stored);
+            return $"up to date: {Assert.Single(fromTheManager.Apps, app => app.AppId == "OWNED").IsUpToDate}, "
+                + $"{Assert.Single(fromTheContainer.Apps, app => app.AppId == "OWNED").IsUpToDate}, {Assert.Single(check.Apps).IsUpToDate}";
+        }
     }
 
     private static HttpClientFactory CreateClients(Func<HttpRequestMessage, HttpResponseMessage?>? overrideResponse = null)

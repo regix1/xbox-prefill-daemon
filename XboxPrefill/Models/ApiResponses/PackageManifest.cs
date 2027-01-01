@@ -13,7 +13,8 @@ namespace XboxPrefill.Models.ApiResponses
         /// <summary>The full CDN root url (scheme + host), used as the upstream CDN for the fill loop.</summary>
         public string CdnRootUrl { get; set; } = string.Empty;
 
-        /// <summary>The package version reported by GetBasePackage. Used as the up-to-date marker.</summary>
+        /// <summary>The version that all packages of the game share, or a hash over the version of each package when they
+        /// differ. Used as the up-to-date marker.</summary>
         public string Version { get; set; } = string.Empty;
 
         /// <summary>The download queue: one entry per package file, with a lancache-relative path + size.</summary>

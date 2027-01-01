@@ -2,15 +2,15 @@ namespace XboxPrefill.Models
 {
     /// <summary>
     /// A prefillable Xbox/MS-Store title. <see cref="AppId"/> is the Store ProductId (the cache key);
-    /// <see cref="BuildVersion"/> is the package version reported by GetBasePackage and is used to decide
-    /// whether the app is already up to date.
+    /// <see cref="BuildVersion"/> stands for the versions of all its packages and is used to decide whether the app is
+    /// already up to date.
     /// </summary>
     public sealed class AppInfo
     {
         /// <summary>The Store ProductId (big id), e.g. <c>9NBLGGH2JHXJ</c>. The primary cache key.</summary>
         public string AppId { get; set; }
 
-        /// <summary>The package version, resolved from GetBasePackage. May be unknown until resolved.</summary>
+        /// <summary>The <see cref="PackageManifest.Version"/> of the title. May be unknown until resolved.</summary>
         public string BuildVersion { get; set; }
 
         /// <summary>Package family name from titlehub, when known.</summary>
