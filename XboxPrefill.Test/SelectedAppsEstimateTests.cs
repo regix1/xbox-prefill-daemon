@@ -1,4 +1,3 @@
-using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using LancachePrefill.Common;
@@ -136,22 +135,13 @@ public sealed class SelectedAppsEstimateTests : IDisposable
     [Fact]
     public async Task AnUpdateOfALaterPackageCountsInTheEstimateAndTheCacheCheck()
     {
-        const long SecondPackageSize = 1024;
         string secondVersion = "revision-2";
+        // The handler behind this one answers the first package, so the two differ in size.
         using HttpClientFactory clients = CreateClients(request =>
-        {
-            Uri uri = request.RequestUri!;
-            string? json = null;
-            if (uri.Query.Contains("bigIds=OWNED", StringComparison.Ordinal))
-            {
-                json = """{"Products":[{"ProductId":"OWNED","DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[{"ContentId":"content-OWNED"},{"ContentId":"content-second"}]}}}]}]}""";
-            }
-            else if (uri.AbsolutePath.EndsWith("/content-second", StringComparison.Ordinal))
-            {
-                json = $$"""{"PackageFound":true,"Version":"{{secondVersion}}","PackageFiles":[{"FileName":"file.bin","FileSize":{{SecondPackageSize}},"RelativeUrl":"/files/second","CdnRootPaths":["https://assets1.xboxlive.com"]}]}""";
-            }
-            return json == null ? null : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
-        });
+            request.RequestUri!.AbsolutePath.EndsWith("/content-OWNED", StringComparison.Ordinal)
+                ? null
+                : GameWithSeveralPackagesTests.Answer(
+                    request, "OWNED", [["content-OWNED", "revision-1"], ["content-second", secondVersion]]));
         var records = new AppInfoHandler(
             Path.Combine(_directory.FullName, "success.json"),
             (source, target) => File.Move(source, target, true));
@@ -168,7 +158,7 @@ public sealed class SelectedAppsEstimateTests : IDisposable
 
         Assert.Equal("up to date: False, False, False", await ReadAsync());
         SelectedAppsStatus updated = await api.GetSelectedAppsStatusAsync(stored);
-        Assert.Equal(PackageSize + SecondPackageSize, Assert.Single(updated.Apps, app => app.AppId == "OWNED").DownloadSize);
+        Assert.Equal(PackageSize + 1024, Assert.Single(updated.Apps, app => app.AppId == "OWNED").DownloadSize);
 
         // The estimate with the manager's list, the estimate with the container's own, and the cache check.
         async Task<string> ReadAsync()

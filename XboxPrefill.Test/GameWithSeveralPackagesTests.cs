@@ -73,8 +73,8 @@ public sealed class GameWithSeveralPackagesTests : IDisposable
         string[][] versions = packages.Split(',').Select(package => package.Split('=')).ToArray();
         using var xbox = new CatalogHandler(["G1"], 1024);
         using var clients = new HttpClientFactory(AnsiConsole.Console, SelectedAppsEstimateTests.CreateAccountManager(),
-            new ApiAuthAndTimeoutTests.CatalogOverrideHandler(xbox, request => Answer(request, versions)),
-            new ApiAuthAndTimeoutTests.CatalogOverrideHandler(xbox, request => Answer(request, versions)));
+            new ApiAuthAndTimeoutTests.CatalogOverrideHandler(xbox, request => Answer(request, "G1", versions)),
+            new ApiAuthAndTimeoutTests.CatalogOverrideHandler(xbox, request => Answer(request, "G1", versions)));
         XboxManager session = TopFallbackCountTests.CreateSession(clients, _records);
         using var budget = new RequestBudget(1);
         var run = new PrefillRun("run", new PrefillProtocol(1), new RunOptions
@@ -89,15 +89,15 @@ public sealed class GameWithSeveralPackagesTests : IDisposable
         return Assert.Single(run.Progress.GetPage().Items);
     }
 
-    // The catalog's list of packages and each package with one file. The handler behind it answers the rest.
-    private static HttpResponseMessage? Answer(HttpRequestMessage request, string[][] versions)
+    // The catalog's list of a game's packages and each package with one file. The handler behind it answers the rest.
+    internal static HttpResponseMessage? Answer(HttpRequestMessage request, string productId, string[][] versions)
     {
         Uri uri = request.RequestUri!;
         string? json = null;
-        if (uri.Query.Contains("bigIds=", StringComparison.Ordinal))
+        if (uri.Query.Contains("bigIds=" + productId, StringComparison.Ordinal))
         {
             string names = string.Join(",", versions.Select(package => $$"""{"ContentId":"{{package[0]}}"}"""));
-            json = """{"Products":[{"ProductId":"G1","DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[""" + names + "]}}}]}]}";
+            json = $$"""{"Products":[{"ProductId":"{{productId}}","DisplaySkuAvailabilities":[{"Sku":{"Properties":{"Packages":[""" + names + "]}}}]}]}";
         }
         else if (versions.FirstOrDefault(package => uri.AbsolutePath.EndsWith("/" + package[0], StringComparison.Ordinal)) is [string id, string version])
         {
