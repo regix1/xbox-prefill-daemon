@@ -30,7 +30,11 @@ namespace XboxPrefill.Handlers
         /// <summary>How long after each failed save the next one is tried. The last delay repeats.</summary>
         internal static readonly IReadOnlyList<TimeSpan> SaveRetryDelays =
         [
-            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(60)
+            TimeSpan.FromSeconds(5),
+            TimeSpan.FromSeconds(10),
+            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(40),
+            TimeSpan.FromSeconds(60)
         ];
 
         // A login whose save failed, as the text for the file. FileRefreshToken is what the file held then: a refresh

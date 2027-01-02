@@ -614,8 +614,17 @@ public sealed class SharedLoginFolderTests : IDisposable
     {
         string[] names =
         [
-            "refresh_token", "refresh_token_issued_at", "displayName", "xuid", "device_key_pkcs8", "xboxlive_token",
-            "xboxlive_uhs", "xboxlive_expires_at", "update_token", "update_uhs", "update_expires_at"
+            "refresh_token",
+            "refresh_token_issued_at",
+            "displayName",
+            "xuid",
+            "device_key_pkcs8",
+            "xboxlive_token",
+            "xboxlive_uhs",
+            "xboxlive_expires_at",
+            "update_token",
+            "update_uhs",
+            "update_expires_at"
         ];
         using XblRequestSigner signer = XblRequestSigner.CreateNew();
         string released = $$"""
