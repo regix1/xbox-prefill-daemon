@@ -14,7 +14,7 @@ namespace XboxPrefill.Test;
 public sealed class RefusalOfARenewedTokenTests : IDisposable
 {
     // The one game of the library, and the name of the run that prefills it.
-    private const string Game = "OWNED";
+    internal const string Game = "OWNED";
 
     // Holds the real Config folder aside until it is disposed.
     private readonly SavedLoginOutlivesRefusedReadsTests _emptyConfig = new();
@@ -113,22 +113,29 @@ public sealed class RefusalOfARenewedTokenTests : IDisposable
         }
         string ended = await ending.WaitAsync(ConnectedDaemon.Limit);
 
-        var wrong = new List<string>();
-        if (ended.Contains("auth-lost", StringComparison.Ordinal) || ended.Contains("\"requiresLogin\":true", StringComparison.Ordinal))
-        {
-            wrong.Add($"the answer says that the sign-in is lost: {ended}");
-        }
+        List<string> wrong = await LossesAsync(daemon, ended);
         if (HoldsAToken(ended)) { wrong.Add("the answer holds an access token"); }
         if (daemon.Log.Any(HoldsAToken)) { wrong.Add("the log holds an access token"); }
-        if (!ConnectedDaemon.Flag(await daemon.StatusAsync(), "isLoggedIn")) { wrong.Add("the daemon signed out"); }
-        if (daemon.States.Contains("auth-required")) { wrong.Add("the manager was told to sign in again"); }
-        if (daemon.RunState("works") == null) { wrong.Add("the other run ended"); }
         XboxAccount stored = SharedLoginFolderTests.SavedAccount()!;
         if (stored.RefreshToken != "o.1.2" || stored.XboxLiveToken == null || stored.UpdateToken == null)
         {
             wrong.Add($"the file holds {stored.RefreshToken} with the access tokens '{stored.XboxLiveToken}' and '{stored.UpdateToken}'");
         }
         return wrong;
+    }
+
+    // What a person lost when a command or a run ended like this.
+    internal static async Task<List<string>> LossesAsync(ConnectedDaemon daemon, string ended)
+    {
+        var losses = new List<string>();
+        if (ended.Contains("auth-lost", StringComparison.Ordinal) || ended.Contains("\"requiresLogin\":true", StringComparison.Ordinal))
+        {
+            losses.Add($"the answer says that the sign-in is lost: {ended}");
+        }
+        if (!ConnectedDaemon.Flag(await daemon.StatusAsync(), "isLoggedIn")) { losses.Add("the daemon signed out"); }
+        if (daemon.States.Contains("auth-required")) { losses.Add("the manager was told to sign in again"); }
+        if (daemon.RunState("works") == null) { losses.Add("the other run ended"); }
+        return losses;
     }
 
     private static bool HoldsAToken(string text)
@@ -138,7 +145,7 @@ public sealed class RefusalOfARenewedTokenTests : IDisposable
         => xbox.Reads.Select(read => read.Authorization.Split(';')[1]);
 
     // The run that is named like the game prefills it, and every other run works until it is canceled.
-    private static async Task<ConnectedDaemon> StartAsync(XboxAccountManager account, SharedLoginFolderTests.XboxAccounts xbox)
+    internal static async Task<ConnectedDaemon> StartAsync(XboxAccountManager account, HttpMessageHandler xbox)
     {
         XboxPrefillApi? api = null;
         ConnectedDaemon daemon = await ConnectedDaemon.StartAsync(xbox, port =>
@@ -154,14 +161,14 @@ public sealed class RefusalOfARenewedTokenTests : IDisposable
     }
 
     // The answer to a command, or how the run of the game ended.
-    private static async Task<string> EndingAsync(ConnectedDaemon daemon, string command)
+    internal static async Task<string> EndingAsync(ConnectedDaemon daemon, string command)
     {
         if (command != Game)
         {
             return (await daemon.SendAsync(new CommandRequest
             {
                 Type = command,
-                Parameters = new() { ["appIds"] = $"[\"{Game}\"]" }
+                Parameters = new() { ["appIds"] = $"[\"{Game}\"]", ["cachedApps"] = $$"""[{"appId":"{{Game}}"}]""" }
             })).GetRawText();
         }
 

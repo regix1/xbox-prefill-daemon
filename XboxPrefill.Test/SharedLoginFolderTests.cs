@@ -656,7 +656,7 @@ public sealed class SharedLoginFolderTests : IDisposable
         if (new DirectoryInfo(AppConfig.ConfigDir).LinkTarget != null) { SavedLoginOutlivesRefusedReadsTests.OpenFolder(); }
     }
 
-    internal static XboxAccountManager LoadWith(XboxAccounts xbox)
+    internal static XboxAccountManager LoadWith(HttpMessageHandler xbox)
     {
         XboxAccountManager account = SavedLoginOutlivesRefusedReadsTests.Load();
         SelectedAppsEstimateTests.SetField(account, "_client", new HttpClient(xbox, disposeHandler: false));
@@ -764,6 +764,10 @@ public sealed class SharedLoginFolderTests : IDisposable
         public static string TitleAccess(string token) => "title-of-" + token;
         public static string UpdateAccess(string token) => "update-of-" + token;
         public static string TitleHeader(string token) => $"XBL3.0 x={token.Split('.')[0]};{TitleAccess(token)}";
+
+        // A refusal with the error body Microsoft documents for Xbox Live.
+        public static HttpResponseMessage Refusal(HttpStatusCode status)
+            => Json("""{"errorCode":8377,"errorMessage":"XUID specified in the claim does not match URI XUID."}""", status);
 
         // A new sign-in at Microsoft, as the refresh token the manager hands over.
         public string Handover(string account)
@@ -899,12 +903,12 @@ public sealed class SharedLoginFolderTests : IDisposable
             {
                 RefusedRead.TrySetResult();
                 await RefuseNow.Task.WaitAsync(cancellationToken);
-                return new HttpResponseMessage(RefusedStatus);
+                return Refusal(RefusedStatus);
             }
             string account = TokenIn(authorization).Split('.')[0];
             if (path.Contains("xuid(", StringComparison.Ordinal) && !path.Contains($"xuid({account})", StringComparison.Ordinal))
             {
-                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+                return Refusal(HttpStatusCode.Forbidden);
             }
             return request.RequestUri.Host == "profile.xboxlive.com"
                 ? Json($$"""{"profileUsers":[{"settings":[{"id":"Gamertag","value":"name-of-{{account}}"}]}]}""")

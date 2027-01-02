@@ -188,7 +188,7 @@ public sealed class XboxApiCancellationTests
         }
     }
 
-    private sealed class BlockingReadStream : Stream
+    internal sealed class BlockingReadStream : Stream
     {
         private readonly TaskCompletionSource<CancellationToken> _readStarted = new(
             TaskCreationOptions.RunContinuationsAsynchronously);

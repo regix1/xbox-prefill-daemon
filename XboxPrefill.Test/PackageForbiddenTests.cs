@@ -185,7 +185,7 @@ public sealed class PackageForbiddenTests
                     : contentId;
                 if (packageStatuses.TryGetValue(appId, out HttpStatusCode status))
                 {
-                    return Task.FromResult(new HttpResponseMessage(status));
+                    return Task.FromResult(SharedLoginFolderTests.XboxAccounts.Refusal(status));
                 }
             }
             return base.SendAsync(request, cancellationToken);

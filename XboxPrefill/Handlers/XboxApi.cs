@@ -55,8 +55,12 @@ namespace XboxPrefill.Handlers
                 request.Headers.Add("x-xbl-contract-version", "2");
                 request.Headers.Add("Accept-Language", "en-US");
                 using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-                if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                // A 403 refuses the account only with Xbox's own error. A block page of a server on the way says nothing about it.
+                if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized
+                    || (response.StatusCode == System.Net.HttpStatusCode.Forbidden && await HasErrorCodeAsync(response, cancellationToken)))
+                {
                     throw new XboxLoginException("Xbox account authorization was rejected. Log in again.", request.Headers.Authorization?.ToString());
+                }
                 response.EnsureSuccessStatusCode();
 
                 using var bodyDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -196,8 +200,12 @@ namespace XboxPrefill.Handlers
                     cancellationToken);
                 if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                     throw new XboxLoginException("Xbox package authorization was rejected. Log in again.", request.Headers.Authorization?.ToString());
-                // A 403 can be about this one game, so it fails this game and the command decides after its last one.
-                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                // A 403 can be about this one game, so it fails this game and the command decides after its last one. It
+                // counts only with Xbox's own error, as for the library. Once an earlier request did not count, no later one
+                // can sign out, so its body is not waited for.
+                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden
+                    && requests.Forbidden == requests.Sent - 1
+                    && await HasErrorCodeAsync(response, cancellationToken))
                 {
                     requests.Forbidden++;
                     requests.RefusedAccessToken = request.Headers.Authorization?.ToString();
@@ -225,6 +233,33 @@ namespace XboxPrefill.Handlers
                 return package ?? new GetBasePackageResponse { PackageFound = false };
             }
             finally { _httpClientFactory.CatalogGate.Release(); }
+        }
+
+        /// <summary>
+        /// True when the body is one of the two errors Microsoft documents for Xbox Live: errorCode (which can be null) with
+        /// errorMessage, or code with source and description. False for any other body, such as a block page, and for one
+        /// that does not arrive in time.
+        /// </summary>
+        private static async Task<bool> HasErrorCodeAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+        {
+            using CancellationTokenSource bodyDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            bodyDeadline.CancelAfter(AppConfig.DefaultRequestTimeout);
+            try
+            {
+                await using Stream stream = await response.Content.ReadAsStreamAsync(bodyDeadline.Token);
+                using JsonDocument error = await JsonDocument.ParseAsync(stream, cancellationToken: bodyDeadline.Token);
+                return error.RootElement.TryGetProperty("errorCode", out _)
+                    || (error.RootElement.TryGetProperty("code", out _) && error.RootElement.TryGetProperty("source", out _));
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or IOException)
+            {
+                // Not JSON, JSON that is no object, or a connection that broke before the end.
+                return false;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
         }
     }
 }

@@ -129,8 +129,14 @@ public sealed class ForbiddenGameTests
         var clock = new CacheStatusClock(start);
         XboxAccountManager account = SelectedAppsEstimateTests.CreateAccountManager();
         SelectedAppsEstimateTests.SetField(account, "_save", (Action)(() => { }));
-        using var packages = new PackageStatusHandler("G1", "", () => clock.Advance(TimeSpan.FromSeconds(8)));
-        using var clients = new HttpClientFactory(AnsiConsole.Console, account, packages, new CatalogHandler(["G1", "G2"], 1024));
+        using var packages = new PackageStatusHandler("G1", "");
+        // The time runs out while the second game is read, after the refusal of the first one was counted.
+        using var catalog = new ApiAuthAndTimeoutTests.CatalogOverrideHandler(new CatalogHandler(["G1", "G2"], 1024), request =>
+        {
+            if (request.RequestUri!.Query.Contains("bigIds=G2", StringComparison.Ordinal)) { clock.Advance(TimeSpan.FromSeconds(8)); }
+            return null;
+        });
+        using var clients = new HttpClientFactory(AnsiConsole.Console, account, packages, catalog);
         using XboxPrefillApi api = ApiAuthAndTimeoutTests.CreateApi(clients, ["G1", "G2"]);
         SelectedAppsEstimateTests.SetField(api, "_clock", clock);
 
@@ -146,13 +152,13 @@ public sealed class ForbiddenGameTests
         Assert.Equal(1, packages.ForbiddenRequests);
         Assert.Equal(2, result.Apps.Count);
         Assert.All(result.Apps, app => Assert.Equal(CacheOutcome.Unknown, app.Outcome));
-        Assert.All(result.Apps, app => Assert.Equal(CacheReason.DeadlineReached, app.Reason));
+        Assert.Equal(CacheReason.InspectionFailed, Assert.Single(result.Apps, app => app.AppId == "G1").Reason);
+        Assert.Equal(CacheReason.DeadlineReached, Assert.Single(result.Apps, app => app.AppId == "G2").Reason);
     }
 
     internal sealed class PackageStatusHandler(
         string forbidden,
-        string unavailable,
-        Action? onForbidden = null) : DelegatingHandler(new CatalogHandler(["G1", "G2"], 1024))
+        string unavailable) : DelegatingHandler(new CatalogHandler(["G1", "G2"], 1024))
     {
         private int _forbiddenRequests;
 
@@ -164,8 +170,7 @@ public sealed class ForbiddenGameTests
             if (forbidden.Split(',').Contains(game))
             {
                 Interlocked.Increment(ref _forbiddenRequests);
-                onForbidden?.Invoke();
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+                return Task.FromResult(SharedLoginFolderTests.XboxAccounts.Refusal(HttpStatusCode.Forbidden));
             }
             if (game == unavailable)
             {
