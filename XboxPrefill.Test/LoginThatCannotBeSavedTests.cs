@@ -80,11 +80,11 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
         Assert.Equal(refreshToken, RestartedLogin());
     }
 
-    // The login that was not saved stays in memory for the next sign-in, and still the daemon is not signed in.
+    // After a refused request the login that was not saved stays in memory for the next sign-in, and a log out ends it.
     [Theory]
-    [InlineData("refused account")]
-    [InlineData("logout")]
-    public async Task ADaemonThatIsNotSignedInNamesNoUnsavedLoginAsync(string ending)
+    [InlineData("refused account", "login-not-saved")]
+    [InlineData("logout", null)]
+    public async Task ADaemonThatIsNotSignedInNamesTheLoginItStillKeepsAsync(string ending, string? expected)
     {
         if (OperatingSystem.IsWindows()) { return; }
 
@@ -107,7 +107,7 @@ public sealed class LoginThatCannotBeSavedTests : IDisposable
 
         JsonElement status = await daemon.StatusAsync();
         Assert.False(ConnectedDaemon.Flag(status, "isLoggedIn"));
-        Assert.Null(ConnectedDaemon.Text(status, "loginSaveFailure"));
+        Assert.Equal(expected, ConnectedDaemon.Text(status, "loginSaveFailure"));
     }
 
     [Fact]

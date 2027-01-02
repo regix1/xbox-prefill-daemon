@@ -37,8 +37,9 @@ namespace XboxPrefill.Handlers
         // token, the text of a damaged file, or null without a file. SaveFailure is null for a renewal: the refresh token
         // still in the file is spent, so the next account manager that finds that token there continues with this login.
         // A new sign-in has a code there, and counts whatever the file holds. FileHoldsLogin and FileXuid tell the next
-        // account manager whose login stays when it cannot read the file.
-        private static (string? FileRefreshToken, bool FileHoldsLogin, string? FileXuid, string? RefreshToken, string Json, long SignIn, string? SaveFailure)? _unsavedRenewal;
+        // account manager whose login stays when it cannot read the file. Refused is true once Microsoft or Xbox Live refused
+        // the login: losing it costs nothing then.
+        private static (string? FileRefreshToken, bool FileHoldsLogin, string? FileXuid, string? RefreshToken, string Json, long SignIn, string? SaveFailure, bool Refused)? _unsavedRenewal;
 
         // What the login file held when this account manager last read or wrote it. The account id is a copy, because a
         // sign-in changes the account object in place.
@@ -332,7 +333,15 @@ namespace XboxPrefill.Handlers
                         if (!TokensAreExpired()) return;
                         continue;
                     }
-                    if (renewed && refusal == null) return;
+                    bool refused = !renewed || refusal != null;
+                    lock (StoreLock)
+                    {
+                        if (_unsavedRenewal is { } unsaved && unsaved.RefreshToken == saved.RefreshToken)
+                        {
+                            _unsavedRenewal = unsaved with { Refused = refused };
+                        }
+                    }
+                    if (!refused) return;
                     if (refusal != null)
                     {
                         if (!interactive) throw refusal;
@@ -1116,11 +1125,12 @@ namespace XboxPrefill.Handlers
 
                 // The token sent was itself never saved when an earlier save failed too; the file holds the one before.
                 // The number stays the one of that sign-in: with its own, this account manager would shut out the one
-                // before it, whose renewal of the same login Microsoft can still answer.
-                (string? fileRefreshToken, bool fileHoldsLogin, string? fileXuid, string? saveFailure, long signIn) =
+                // before it, whose renewal of the same login Microsoft can still answer. A refused login stays refused until
+                // LoginAsync knows more.
+                (string? fileRefreshToken, bool fileHoldsLogin, string? fileXuid, string? saveFailure, long signIn, bool refused) =
                     _unsavedRenewal is { } earlier && earlier.RefreshToken == sentRefreshToken
-                        ? (earlier.FileRefreshToken, earlier.FileHoldsLogin, earlier.FileXuid, earlier.SaveFailure, earlier.SignIn)
-                        : (sentRefreshToken, true, Account.Xuid, null, 0);
+                        ? (earlier.FileRefreshToken, earlier.FileHoldsLogin, earlier.FileXuid, earlier.SaveFailure, earlier.SignIn, earlier.Refused)
+                        : (sentRefreshToken, true, Account.Xuid, null, 0, false);
                 (string? Held, XboxAccount? Login, string? Content) store = default;
                 bool replaced;
                 try
@@ -1130,14 +1140,14 @@ namespace XboxPrefill.Handlers
                 }
                 catch
                 {
-                    _unsavedRenewal = (fileRefreshToken, fileHoldsLogin, fileXuid, Account.RefreshToken, json, signIn, saveFailure);
+                    _unsavedRenewal = (fileRefreshToken, fileHoldsLogin, fileXuid, Account.RefreshToken, json, signIn, saveFailure, refused);
                     throw;
                 }
 
                 if (!replaced && saveFailure != null)
                 {
                     // The file holds another login, and the sign-in of this process still counts.
-                    _unsavedRenewal = (fileRefreshToken, store.Login != null, store.Login?.Xuid, Account.RefreshToken, json, signIn, saveFailure);
+                    _unsavedRenewal = (fileRefreshToken, store.Login != null, store.Login?.Xuid, Account.RefreshToken, json, signIn, saveFailure, refused);
                     return;
                 }
                 _unsavedRenewal = null;
@@ -1200,13 +1210,14 @@ namespace XboxPrefill.Handlers
                     FileLogger.LogExceptionNoStackTrace("The earlier Xbox login could not be deleted", ex);
                 }
             }
-            _unsavedRenewal = (held, holdsLogin, xuid, Account.RefreshToken, json, _signIn, saveFailure);
+            _unsavedRenewal = (held, holdsLogin, xuid, Account.RefreshToken, json, _signIn, saveFailure, false);
         }
 
         /// <summary>
-        /// Why the new sign-in of this process is only in memory, or null. Read without <see cref="StoreLock"/>.
+        /// Why the new sign-in of this process is only in memory, or null, also once that login was refused. Read without
+        /// <see cref="StoreLock"/>.
         /// </summary>
-        internal static string? LoginSaveFailure => _unsavedRenewal?.SaveFailure;
+        internal static string? LoginSaveFailure => _unsavedRenewal is { Refused: false } unsaved ? unsaved.SaveFailure : null;
 
         /// <summary>True while a login is only in memory. Read without <see cref="StoreLock"/>.</summary>
         internal static bool HasUnsavedLogin => _unsavedRenewal != null;

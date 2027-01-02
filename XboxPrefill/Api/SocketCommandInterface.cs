@@ -927,7 +927,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
                 SignInFailure = _signInFailure,
                 SignInFailureMessage = _signInFailureMessage,
                 IsLoggedIn = isLoggedIn,
-                LoginSaveFailure = isLoggedIn ? Handlers.XboxAccountManager.LoginSaveFailure : null,
+                LoginSaveFailure = Handlers.XboxAccountManager.LoginSaveFailure,
                 IsInitialized = _api?.IsInitialized ?? false,
                 IsPrefilling = _prefillOperation.IsRunning,
                 ProtocolVersion = PrefillProtocol.Version,
@@ -1417,7 +1417,7 @@ public sealed class SocketCommandInterface : IAsyncDisposable
 
     private async Task BroadcastStatusAsync(string status, string message, string? displayName = null, string? errorCode = null, string? reasonCode = null)
     {
-        var statusEvent = new AuthStateEvent(status, message, displayName, errorCode, reasonCode);
+        var statusEvent = new AuthStateEvent(status, message, displayName, errorCode, reasonCode, Handlers.XboxAccountManager.LoginSaveFailure);
         await _socketServer.BroadcastAuthStateAsync(statusEvent);
     }
 

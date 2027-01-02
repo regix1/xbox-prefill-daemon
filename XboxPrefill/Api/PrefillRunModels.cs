@@ -170,9 +170,9 @@ public class StatusData
     public string? SignInFailureMessage { get; init; }
 
     /// <summary>
-    /// Why the login of the signed-in account is only in memory: <c>login-not-saved</c>, or <c>earlier-login-kept</c>
-    /// when the file still holds an earlier login that can return after a restart. Null once it is saved, and while
-    /// nobody is signed in.
+    /// Why a login is only in memory: <c>login-not-saved</c>, or <c>earlier-login-kept</c> when the file still holds an
+    /// earlier login that can return after a restart. Also set while nobody is signed in, because the next sign-in uses
+    /// that login. Null once it is saved, and once a log out or a refusal by Microsoft ended it.
     /// </summary>
     public string? LoginSaveFailure { get; init; }
 
@@ -306,10 +306,10 @@ public class ProgressEvent : SocketEvent<PrefillProgressUpdate>
 
 public class AuthStateEvent : SocketEvent<AuthStateData>
 {
-    public AuthStateEvent(string state, string? message = null, string? displayName = null, string? errorCode = null, string? reasonCode = null)
+    public AuthStateEvent(string state, string? message = null, string? displayName = null, string? errorCode = null, string? reasonCode = null, string? loginSaveFailure = null)
     {
         Type = "auth-state";
-        Data = new AuthStateData { State = state, Message = message, DisplayName = displayName, ErrorCode = errorCode, ReasonCode = reasonCode };
+        Data = new AuthStateData { State = state, Message = message, DisplayName = displayName, ErrorCode = errorCode, ReasonCode = reasonCode, LoginSaveFailure = loginSaveFailure };
     }
 }
 
@@ -321,6 +321,8 @@ public class AuthStateData
     public string? ErrorCode { get; init; }
     /// <summary>Why the sign-in failed, when the client can act on it. Left out in every other case.</summary>
     public string? ReasonCode { get; init; }
+    /// <summary>The same as <see cref="StatusData.LoginSaveFailure"/>, at the moment of this message.</summary>
+    public string? LoginSaveFailure { get; init; }
 }
 
 public enum SocketServerMode

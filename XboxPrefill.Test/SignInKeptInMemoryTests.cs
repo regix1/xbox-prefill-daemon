@@ -179,6 +179,42 @@ public sealed class SignInKeptInMemoryTests : IDisposable
         Assert.Equal("n.1.3", RestartedLogin());
     }
 
+    // A request ends the sign-in. Either only its access token is refused, and the next sign-in goes on with the login in
+    // memory, or the login itself, by Microsoft or by Xbox Live. LANCache Manager must not replace the container while the
+    // login is still good.
+    [Theory]
+    [InlineData("the access token", "login-not-saved")]
+    [InlineData("the login", null)]
+    [InlineData("the account", null)]
+    public async Task ADaemonThatSignedOutNamesTheLoginItStillKeepsAsync(string refused, string? expected)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        XboxAccountManager account = SharedLoginFolderTests.LoadWith(_xbox);
+        await SignInUnsavedAsync(account, "n");
+        await using ConnectedDaemon daemon = await StartAsync(account);
+        if (refused == "the access token")
+        {
+            _xbox.RefusedAccess = SharedLoginFolderTests.XboxAccounts.TitleAccess("n.1.2");
+            _xbox.RefuseNow.SetResult();
+        }
+        else
+        {
+            SharedLoginFolderTests.RunOut(account);
+            if (refused == "the login") { _xbox.Spend("n.1.2"); }
+            else { _xbox.RefusedAccount = "n"; }
+        }
+        Break("folder");
+        await daemon.SendAsync("get-owned-games").WaitAsync(ConnectedDaemon.Limit);
+        JsonElement signedOut = await daemon.WaitForStateAsync("auth-required");
+        JsonElement status = await daemon.StatusAsync();
+        Repair();
+
+        Assert.Equal(expected, ConnectedDaemon.Text(signedOut, "loginSaveFailure"));
+        Assert.False(ConnectedDaemon.Flag(status, "isLoggedIn"), status.GetRawText());
+        Assert.Equal(expected, ConnectedDaemon.Text(status, "loginSaveFailure"));
+    }
+
     // The file holds an earlier login. A refused key still allows the delete of the file, and a refused folder does not.
     [Theory]
     [InlineData("another account", "key", "login-not-saved", false)]
